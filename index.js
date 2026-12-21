@@ -31,6 +31,7 @@
 //   console.log(`Example app listening on port ${PORT}`);
 // });
 
+import crypto from "node:crypto";
 import express from "express";
 import { MongoClient, ObjectId } from "mongodb";
 import cors from "cors";
@@ -82,62 +83,184 @@ const userCollection = db.collection("user");
 const slotsCollection = db.collection("consultationSlots");
 
 // ======================================
-// Doctor Verification (No JWT)
+// Better Auth JWT Verification
+// ======================================
+
+const AUTH_JWKS_TTL_MS = 5 * 60 * 1000;
+
+let cachedJwks = { keys: [], fetchedAt: 0 };
+
+const normalizeEmail = (value) => {
+  const raw = Array.isArray(value) ? value[0] : value;
+
+  return raw ? raw.toString().trim().toLowerCase() : "";
+};
+
+/**
+ * Loads the Better Auth signing keys from the shared `caresync` database (the
+ * `jwks` collection written by the jwt() plugin in the Next.js app).
+ */
+const loadJwks = async (forceRefresh = false) => {
+  if (
+    !forceRefresh &&
+    cachedJwks.keys.length &&
+    Date.now() - cachedJwks.fetchedAt < AUTH_JWKS_TTL_MS
+  ) {
+    return cachedJwks.keys;
+  }
+
+  const docs = await db.collection("jwks").find({}).toArray();
+  const keys = [];
+
+  for (const doc of docs) {
+    try {
+      const jwk =
+        typeof doc.publicKey === "string"
+          ? JSON.parse(doc.publicKey)
+          : doc.publicKey;
+
+      keys.push({
+        kid: String(doc._id),
+        key: crypto.createPublicKey({ key: jwk, format: "jwk" }),
+      });
+    } catch (error) {
+      console.error("Skipping invalid JWKS key:", error?.message);
+    }
+  }
+
+  cachedJwks = { keys, fetchedAt: Date.now() };
+
+  return keys;
+};
+
+const decodeJwtPart = (part) =>
+  JSON.parse(Buffer.from(part, "base64url").toString("utf8"));
+
+/** Verifies a Better Auth JWT (EdDSA) and returns its payload, or null. */
+const verifyAuthToken = async (token) => {
+  const parts = String(token || "").split(".");
+
+  if (parts.length !== 3) return null;
+
+  try {
+    const [encodedHeader, encodedPayload, encodedSignature] = parts;
+    const header = decodeJwtPart(encodedHeader);
+    const payload = decodeJwtPart(encodedPayload);
+
+    if (header?.alg !== "EdDSA") return null;
+
+    let keys = await loadJwks();
+    let keyEntry = keys.find((entry) => entry.kid === header.kid);
+
+    if (!keyEntry) {
+      // The signing keys may have rotated since they were cached.
+      keys = await loadJwks(true);
+      keyEntry = keys.find((entry) => entry.kid === header.kid);
+    }
+
+    if (!keyEntry) return null;
+
+    const signatureValid = crypto.verify(
+      null,
+      Buffer.from(`${encodedHeader}.${encodedPayload}`),
+      keyEntry.key,
+      Buffer.from(encodedSignature, "base64url"),
+    );
+
+    if (!signatureValid) return null;
+
+    if (typeof payload.exp === "number" && payload.exp * 1000 <= Date.now()) {
+      return null;
+    }
+
+    return payload;
+  } catch {
+    return null;
+  }
+};
+
+// ======================================
+// Doctor Verification
 // ======================================
 
 const verifyDoctor = async (req, res, next) => {
-  // try {
-  console.log(req.query);
-  const email = req.body.email || req.query.email;
+  try {
+    // The doctor workspace sends `Authorization: Bearer <Better Auth JWT>`.
+    // Verify it when present so a caller can only act as the signed-in doctor.
+    const authorization = req.headers.authorization || "";
+    let tokenPayload = null;
+    const bearerMatch = authorization.match(/^Bearer\s+(.+)$/i);
 
-  console.log(email);
+    if (bearerMatch) {
+      tokenPayload = await verifyAuthToken(bearerMatch[1].trim());
 
-  if (!email) {
-    return res.status(400).json({
+      if (!tokenPayload) {
+        return res.status(401).json({
+          success: false,
+          message: "Your session has expired. Please sign in again.",
+        });
+      }
+    }
+
+    // Express 5 leaves `req.body` undefined for GET/DELETE requests, so the
+    // email may come from the body (POST/PATCH) or the query string (GET/DELETE).
+    const email = normalizeEmail(
+      req.body?.email || req.query.email || tokenPayload?.email,
+    );
+
+    if (!email) {
+      return res.status(400).json({
+        success: false,
+        message: "Doctor email is required",
+      });
+    }
+
+    const tokenEmail = normalizeEmail(tokenPayload?.email);
+
+    if (tokenEmail && tokenEmail !== email) {
+      return res.status(403).json({
+        success: false,
+        message: "You can only manage your own consultation slots",
+      });
+    }
+
+    const doctorQuery =
+      tokenPayload?.sub && ObjectId.isValid(String(tokenPayload.sub))
+        ? { _id: new ObjectId(String(tokenPayload.sub)), role: "doctor" }
+        : { email, role: "doctor" };
+
+    const doctor = await userCollection.findOne(doctorQuery);
+
+    if (!doctor) {
+      return res.status(404).json({
+        success: false,
+        message: "Doctor profile not found",
+      });
+    }
+
+    if (!doctor.clinic) {
+      return res.status(400).json({
+        success: false,
+        message: "Doctor clinic affiliation not found",
+      });
+    }
+
+    req.doctor = {
+      doctorId: doctor._id,
+      doctorName: doctor.name,
+      clinicId: doctor.clinic,
+      email: doctor.email,
+    };
+
+    next();
+  } catch (error) {
+    console.error("Doctor verification error:", error);
+
+    res.status(500).json({
       success: false,
-      message: "Doctor email is required",
+      message: "Doctor verification failed",
     });
   }
-
-  const doctor = await userCollection.findOne({
-    email: email,
-    role: "doctor",
-  });
-
-  console.log(doctor);
-
-  if (!doctor) {
-    return res.status(404).json({
-      success: false,
-      message: "Doctor profile not found",
-    });
-  }
-
-  if (!doctor.clinic) {
-    return res.status(400).json({
-      success: false,
-      message: "Doctor clinic affiliation not found",
-    });
-  }
-
-  console.log(doctor);
-
-  req.doctor = {
-    doctorId: doctor._id,
-    doctorName: doctor.name,
-    clinicId: doctor.clinic,
-    email: doctor.email,
-  };
-
-  next();
-  // } catch (error) {
-  //   console.error("Doctor verification error:", error);
-
-  //   res.status(500).json({
-  //     success: false,
-  //     message: "Doctor verification failed",
-  //   });
-  // }
 };
 
 // ======================================
@@ -509,6 +632,7 @@ app.delete("/api/slots/:id", verifyDoctor, async (req, res) => {
     res.status(200).json({
       success: true,
       message: "Slot deleted successfully",
+      data: null,
     });
   } catch (error) {
     console.error("Delete slot error:", error);
@@ -526,6 +650,30 @@ app.delete("/api/slots/:id", verifyDoctor, async (req, res) => {
 
 app.get("/", (req, res) => {
   res.send("CareSync Server is Running!");
+});
+
+// ======================================
+// Fallbacks (always JSON so the frontend can show the message)
+// ======================================
+
+app.use((req, res) => {
+  res.status(404).json({
+    success: false,
+    message: `Route not found: ${req.method} ${req.originalUrl}`,
+  });
+});
+
+// Centralized error handler: Express 5 forwards rejected async handlers here,
+// so a failure never escapes as an HTML error page.
+app.use((err, req, res, _next) => {
+  console.error(`[${req.method} ${req.originalUrl}]`, err);
+
+  const status = err?.status || err?.statusCode || 500;
+
+  res.status(status).json({
+    success: false,
+    message: err?.message || "Internal server error",
+  });
 });
 
 // ======================================
