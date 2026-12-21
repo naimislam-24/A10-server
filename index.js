@@ -1,36 +1,3 @@
-// import express from "express";
-// import { MongoClient } from "mongodb";
-// import cors from "cors";
-// const PORT = 5000;
-// import "dotenv/config";
-
-// const app = express();
-// // app.use(cors());
-// app.use(express.json());
-
-// const client = new MongoClient(process.env.MONGODB_URI);
-// export async function connectToMongoDB() {
-//   try {
-//     await client.connect();
-//     console.log("You successfully connected to MongoDB!");
-//     return client;
-//   } catch (err) {
-//     console.dir(err);
-//   }
-// }
-// const connectedClient = await connectToMongoDB();
-// const db = connectedClient.db("caresync");
-// const usersvendorcollection = db.collection("usersvendor");
-
-// // http://localhost:5000
-// app.get("/", (req, res) => {
-//   res.send("Hello World!");
-// });
-
-// app.listen(PORT, () => {
-//   console.log(`Example app listening on port ${PORT}`);
-// });
-
 import crypto from "node:crypto";
 import express from "express";
 import { MongoClient, ObjectId } from "mongodb";
@@ -186,20 +153,24 @@ const verifyAuthToken = async (token) => {
 const verifyDoctor = async (req, res, next) => {
   try {
     // The doctor workspace sends `Authorization: Bearer <Better Auth JWT>`.
-    // Verify it when present so a caller can only act as the signed-in doctor.
+    // Require and verify it so a caller can only act as the signed-in doctor.
     const authorization = req.headers.authorization || "";
-    let tokenPayload = null;
     const bearerMatch = authorization.match(/^Bearer\s+(.+)$/i);
 
-    if (bearerMatch) {
-      tokenPayload = await verifyAuthToken(bearerMatch[1].trim());
+    if (!bearerMatch) {
+      return res.status(401).json({
+        success: false,
+        message: "Authentication required. Please sign in again.",
+      });
+    }
 
-      if (!tokenPayload) {
-        return res.status(401).json({
-          success: false,
-          message: "Your session has expired. Please sign in again.",
-        });
-      }
+    const tokenPayload = await verifyAuthToken(bearerMatch[1].trim());
+
+    if (!tokenPayload) {
+      return res.status(401).json({
+        success: false,
+        message: "Your session has expired. Please sign in again.",
+      });
     }
 
     // Express 5 leaves `req.body` undefined for GET/DELETE requests, so the
@@ -277,8 +248,8 @@ const isValidTime = (time) => {
   return /^([01]\d|2[0-3]):[0-5]\d$/.test(time);
 };
 
-const validateSlot = (data) => {
-  const { date, startTime, endTime, fee, mode } = data;
+const validateSlot = (data = {}) => {
+  const { date, startTime, endTime, fee, mode } = data || {};
 
   if (!date || !startTime || !endTime || fee === undefined || !mode) {
     return "All fields are required";
@@ -616,16 +587,37 @@ app.delete("/api/slots/:id", verifyDoctor, async (req, res) => {
       });
     }
 
+    const doctorId = req.doctor.doctorId;
+
+    const slot = await slotsCollection.findOne({
+      _id: new ObjectId(id),
+      doctorId,
+    });
+
+    if (!slot) {
+      return res.status(404).json({
+        success: false,
+        message: "Slot not found",
+      });
+    }
+
+    if (slot.status === "Booked") {
+      return res.status(400).json({
+        success: false,
+        message: "Booked slots cannot be deleted",
+      });
+    }
+
     const result = await slotsCollection.findOneAndDelete({
       _id: new ObjectId(id),
-      doctorId: req.doctor.doctorId,
+      doctorId,
       status: "Available",
     });
 
     if (!result) {
-      return res.status(404).json({
+      return res.status(409).json({
         success: false,
-        message: "Slot not found or already booked",
+        message: "Slot could not be deleted",
       });
     }
 
