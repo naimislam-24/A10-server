@@ -69,7 +69,28 @@ const ensurePatientDashboardIndexes = async () => {
   }
 };
 
+// Admin list/analytics queries filter and sort the same collections, so they
+// get their own covering indexes before the admin dashboard is used.
+const ensureAdminIndexes = async () => {
+  try {
+    await Promise.all([
+      userCollection.createIndex({ role: 1, verificationStatus: 1 }),
+      userCollection.createIndex({ role: 1, createdAt: -1 }),
+      appointmentsCollection.createIndex({ status: 1, createdAt: -1 }),
+      appointmentsCollection.createIndex({ date: 1 }),
+      transactionsCollection.createIndex({ paymentStatus: 1, createdAt: -1 }),
+      transactionsCollection.createIndex({ transactionId: 1 }),
+    ]);
+  } catch (error) {
+    console.warn(
+      "Could not ensure admin dashboard indexes:",
+      error?.message || error,
+    );
+  }
+};
+
 await ensurePatientDashboardIndexes();
+await ensureAdminIndexes();
 
 // ======================================
 // Better Auth JWT Verification
@@ -228,6 +249,18 @@ const verifyDoctor = async (req, res, next) => {
       return res.status(404).json({
         success: false,
         message: "Doctor profile not found",
+      });
+    }
+
+    // A suspended doctor must not create or change bookable slots, which
+    // keeps them from appearing as available for new appointments. Existing
+    // appointment records are never touched by suspension.
+    if (
+      String(doctor.accountStatus || "").trim().toLowerCase() === "suspended"
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: "This doctor account is suspended and cannot manage slots",
       });
     }
 
@@ -1174,9 +1207,11 @@ const serializeTransaction = (doc, context) => {
   };
 };
 
-const enrichTransactions = async (docs, patientName) => {
-  if (!docs.length) return [];
-
+/**
+ * Loads the appointment and doctor documents a batch of transactions refers
+ * to. Shared by the patient payment history and the admin transaction audit.
+ */
+const buildTransactionContext = async (docs) => {
   const appointmentVariants = [
     ...new Map(
       docs
@@ -1211,7 +1246,15 @@ const enrichTransactions = async (docs, patientName) => {
   }
 
   const doctorMap = await buildDoctorMap([...doctorIds]);
-  const context = { appointmentMap, doctorMap, patientName };
+
+  return { appointmentMap, doctorMap };
+};
+
+const enrichTransactions = async (docs, patientName) => {
+  if (!docs.length) return [];
+
+  const context = await buildTransactionContext(docs);
+  context.patientName = patientName;
 
   return docs.map((doc) => serializeTransaction(doc, context));
 };
@@ -1822,6 +1865,1656 @@ app.get(
   ],
   verifyPatient,
   getPatientDashboardStats,
+);
+
+// ======================================
+// Admin Dashboard
+// ======================================
+//
+// Admin endpoints reuse the Better Auth JWT already verified for the patient
+// and doctor workspaces: `verifyAdmin` validates the bearer token against the
+// shared JWKS and then re-reads the caller's role from the `user` collection,
+// so neither a role nor a user id supplied by the frontend is ever trusted.
+//
+// Existing collections read here:
+// `user`           — Better Auth users (role, verificationStatus, documents)
+// `appointments`   — appointment documents (see patient dashboard notes)
+// `transactions`   — payment records (see patient dashboard notes)
+
+const ADMIN_ROLE_VALUES = ["admin", "doctor", "patient"];
+
+const escapeRegex = (value) =>
+  String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+const parsePagination = (query = {}, defaultLimit = 10, maxLimit = 50) => {
+  const page = Math.max(1, Number(query.page) || 1);
+  const limit = Math.min(
+    maxLimit,
+    Math.max(1, Number(query.limit) || defaultLimit),
+  );
+
+  return { page, limit, skip: (page - 1) * limit };
+};
+
+const buildPagination = (total, page, limit) => ({
+  total,
+  page,
+  limit,
+  totalPages: Math.max(1, Math.ceil(total / limit)),
+});
+
+const isDateOnlyString = (value) =>
+  /^\d{4}-\d{2}-\d{2}$/.test(String(value || "")) &&
+  !Number.isNaN(new Date(`${value}T00:00:00Z`).getTime());
+
+/**
+ * Rejects a non-empty filter whose value is not in `allowed`. Responds 400 and
+ * returns `false` when invalid, so handlers can `return` early; a missing
+ * filter is always valid.
+ */
+const validateFilter = (res, value, allowed, label) => {
+  const raw = String(value ?? "").trim().toLowerCase();
+
+  if (raw && !allowed.includes(raw)) {
+    res.status(400).json({
+      success: false,
+      message: `Invalid ${label}. Use one of: ${allowed.join(", ")}.`,
+    });
+    return false;
+  }
+
+  return true;
+};
+
+/** Like `validateFilter`, but for `YYYY-MM-DD` date bounds. */
+const validateDateBound = (res, value, label) => {
+  const raw = String(value ?? "").trim();
+
+  if (raw && !isDateOnlyString(raw)) {
+    res.status(400).json({
+      success: false,
+      message: `${label} must use the YYYY-MM-DD format.`,
+    });
+    return false;
+  }
+
+  return true;
+};
+
+const normalizeVerificationStatus = (value) => {
+  const status = String(value ?? "").trim().toLowerCase();
+
+  if (["approved", "verified", "active"].includes(status)) return "approved";
+  if (["rejected", "declined", "denied"].includes(status)) return "rejected";
+
+  return "pending";
+};
+
+/** Accounts without an `accountStatus` field are active by definition. */
+const getAccountStatus = (doc) => {
+  const status = String(doc?.accountStatus ?? "").trim().toLowerCase();
+
+  return status === "suspended" ? "suspended" : "active";
+};
+
+const isDoctorSuspended = (doc) => getAccountStatus(doc) === "suspended";
+
+const DOCTOR_DOCUMENT_FIELDS = [
+  ["documents", "Submitted document"],
+  ["medicalLicense", "Medical license"],
+  ["licenseDocument", "Medical license"],
+  ["certificates", "Certificate"],
+  ["credentials", "Credential"],
+];
+
+/**
+ * Collects document links a doctor submitted with the application. Sign-up
+ * does not upload files yet, so most accounts have none and the admin UI is
+ * expected to render an empty state instead of broken previews.
+ */
+const serializeDoctorDocuments = (doc) => {
+  const documents = [];
+
+  const push = (value, label) => {
+    if (!value) return;
+
+    if (typeof value === "string") {
+      if (/^https?:\/\//i.test(value)) {
+        documents.push({ name: label, url: value, type: "link" });
+      }
+      return;
+    }
+
+    if (Array.isArray(value)) {
+      value.forEach((item, index) => push(item, `${label} ${index + 1}`));
+      return;
+    }
+
+    if (typeof value === "object") {
+      const url =
+        value.url || value.link || value.href || value.fileUrl || null;
+
+      if (typeof url === "string" && /^https?:\/\//i.test(url)) {
+        documents.push({
+          name: String(value.name || value.label || value.fileName || label),
+          url,
+          type: /\.(png|jpe?g|webp|gif|svg)(\?|#|$)/i.test(url)
+            ? "image"
+            : "file",
+        });
+      }
+    }
+  };
+
+  DOCTOR_DOCUMENT_FIELDS.forEach(([field, label]) => push(doc?.[field], label));
+
+  return documents;
+};
+
+const serializeAdminDoctor = (doc) => ({
+  id: String(doc._id),
+  name: doc.name || "Doctor",
+  email: doc.email || "",
+  image: doc.image || null,
+  specialty: doc.department || doc.specialtyTitle || "",
+  specialtyTitle: doc.specialtyTitle || "",
+  department: doc.department || "",
+  clinic: doc.clinic || "",
+  city: doc.city || "",
+  licenseNumber: doc.licenseNumber || "",
+  consultationFee: doc.consultationFee || "",
+  verificationStatus: normalizeVerificationStatus(doc.verificationStatus),
+  verifiedSpecialist: doc.verifiedSpecialist === true,
+  accountStatus: getAccountStatus(doc),
+  suspensionReason: doc.suspensionReason || null,
+  suspendedAt: toIsoString(doc.suspendedAt),
+  reactivatedAt: toIsoString(doc.reactivatedAt),
+  rejectionReason: doc.rejectionReason || null,
+  reviewedAt: toIsoString(doc.reviewedAt ?? doc.verifiedAt ?? doc.rejectedAt),
+  reviewedBy:
+    doc.reviewedBy !== null && doc.reviewedBy !== undefined
+      ? String(doc.reviewedBy)
+      : null,
+  applicationDate: toIsoString(doc.createdAt),
+  createdAt: toIsoString(doc.createdAt),
+  updatedAt: toIsoString(doc.updatedAt),
+  documents: serializeDoctorDocuments(doc),
+});
+
+/** User list rows: no password, session, or other authentication material. */
+const serializeAdminUser = (doc) => {
+  const rawRole = String(doc.role || "").trim().toLowerCase();
+  const role = ADMIN_ROLE_VALUES.includes(rawRole) ? rawRole : "patient";
+
+  return {
+    id: String(doc._id),
+    name: doc.name || "User",
+    email: doc.email || "",
+    role,
+    image: doc.image || null,
+    emailVerified: doc.emailVerified === true,
+    verificationStatus:
+      role === "doctor" ? normalizeVerificationStatus(doc.verificationStatus) : null,
+    accountStatus: getAccountStatus(doc),
+    createdAt: toIsoString(doc.createdAt),
+    updatedAt: toIsoString(doc.updatedAt),
+  };
+};
+
+const verifyAdmin = async (req, res, next) => {
+  try {
+    // The admin workspace sends `Authorization: Bearer <Better Auth JWT>`.
+    // The signature is verified against the shared JWKS, then the role is
+    // read from the database — a client-supplied role is never accepted.
+    const authorization = req.headers.authorization || "";
+    const bearerMatch = authorization.match(/^Bearer\s+(.+)$/i);
+
+    if (!bearerMatch) {
+      return res.status(401).json({
+        success: false,
+        message: "Authentication required. Please sign in again.",
+      });
+    }
+
+    const tokenPayload = await verifyAuthToken(bearerMatch[1].trim());
+
+    if (!tokenPayload) {
+      return res.status(401).json({
+        success: false,
+        message: "Your session has expired. Please sign in again.",
+      });
+    }
+
+    const tokenUserId = String(tokenPayload?.sub ?? "");
+    const tokenEmail = normalizeEmail(tokenPayload?.email);
+
+    let admin = null;
+
+    if (isObjectIdString(tokenUserId)) {
+      admin = await userCollection.findOne({
+        _id: { $in: objectIdVariants(tokenUserId) },
+      });
+    }
+
+    if (!admin && tokenEmail) {
+      admin = await findUserByEmail(tokenEmail);
+    }
+
+    if (!admin) {
+      return res.status(401).json({
+        success: false,
+        message: "Account not found. Please sign in again.",
+      });
+    }
+
+    if (String(admin.role || "").trim().toLowerCase() !== "admin") {
+      return res.status(403).json({
+        success: false,
+        message: "Administrator access is required for this action.",
+      });
+    }
+
+    req.admin = {
+      adminId: admin._id,
+      name: admin.name || "Administrator",
+      email: admin.email || tokenEmail,
+    };
+
+    next();
+  } catch (error) {
+    console.error("Admin verification error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Administrator verification failed",
+    });
+  }
+};
+
+/** Shared `$and` query for the doctor lists (search + filters). */
+const buildDoctorListQuery = (query = {}) => {
+  const conditions = [{ role: { $regex: /^\s*doctor\s*$/i } }];
+
+  const search = String(query.search || "").trim();
+
+  if (search) {
+    const pattern = { $regex: escapeRegex(search), $options: "i" };
+
+    conditions.push({
+      $or: [
+        { name: pattern },
+        { email: pattern },
+        { department: pattern },
+        { specialtyTitle: pattern },
+        { clinic: pattern },
+        { licenseNumber: pattern },
+      ],
+    });
+  }
+
+  const verification = String(query.verificationStatus || "")
+    .trim()
+    .toLowerCase();
+
+  if (["pending", "approved", "rejected"].includes(verification)) {
+    if (verification === "pending") {
+      conditions.push({
+        $or: [
+          { verificationStatus: { $regex: /^\s*pending\s*$/i } },
+          { verificationStatus: { $in: [null, ""] } },
+          { verificationStatus: { $exists: false } },
+        ],
+      });
+    } else {
+      conditions.push({
+        verificationStatus: {
+          $regex: new RegExp(`^\\s*${verification}\\s*$`, "i"),
+        },
+      });
+    }
+  }
+
+  const accountStatus = String(query.accountStatus || "").trim().toLowerCase();
+
+  if (accountStatus === "suspended") {
+    conditions.push({ accountStatus: { $regex: /^\s*suspended\s*$/i } });
+  } else if (accountStatus === "active") {
+    conditions.push({
+      $or: [
+        { accountStatus: { $regex: /^\s*active\s*$/i } },
+        { accountStatus: { $in: [null, ""] } },
+        { accountStatus: { $exists: false } },
+      ],
+    });
+  }
+
+  return { $and: conditions };
+};
+
+// ======================================
+// GET ADMIN OVERVIEW
+// GET /admin/overview
+// ======================================
+
+const getAdminOverview = async (req, res) => {
+  try {
+    const now = new Date();
+    const firstOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+    const seriesStart = new Date(now.getFullYear(), now.getMonth() - 11, 1);
+
+    const doctorRole = { role: { $regex: /^\s*doctor\s*$/i } };
+    const successPaymentMatch = {
+      $expr: {
+        $in: [
+          {
+            $toLower: {
+              $ifNull: ["$paymentStatus", { $ifNull: ["$status", ""] }],
+            },
+          },
+          PAYMENT_SUCCESS_VALUES,
+        ],
+      },
+    };
+    const transactionDateExpr = {
+      $convert: {
+        input: {
+          $ifNull: [
+            "$paidAt",
+            { $ifNull: ["$paymentDate", { $ifNull: ["$transactionDate", "$createdAt"] }] },
+          ],
+        },
+        to: "date",
+        onError: null,
+        onNull: null,
+      },
+    };
+
+    // `Promise.allSettled` instead of `Promise.all`: if one pipeline fails,
+    // the others must not become unhandled rejections that crash the process.
+    const settled = await Promise.allSettled([
+      userCollection.countDocuments({}),
+      userCollection.countDocuments(doctorRole),
+      userCollection.countDocuments({
+        $and: [
+          doctorRole,
+          {
+            $or: [
+              { verificationStatus: { $regex: /^\s*pending\s*$/i } },
+              { verificationStatus: { $in: [null, ""] } },
+              { verificationStatus: { $exists: false } },
+            ],
+          },
+        ],
+      }),
+      userCollection.countDocuments({
+        $and: [
+          doctorRole,
+          {
+            $or: [
+              { verifiedSpecialist: true },
+              {
+                verificationStatus: {
+                  $regex: /^\s*(approved|verified)\s*$/i,
+                },
+              },
+            ],
+          },
+        ],
+      }),
+      // Revenue only counts successfully completed payments; pending, failed
+      // and refunded records are excluded by the status match above.
+      transactionsCollection
+        .aggregate([
+          // `$expr` is a query operator, so it has to run inside `$match` —
+          // as a bare stage MongoDB rejects the whole pipeline.
+          { $match: successPaymentMatch },
+          {
+            $group: {
+              _id: { $toUpper: { $ifNull: ["$currency", "BDT"] } },
+              total: { $sum: { $ifNull: ["$amount", 0] } },
+              count: { $sum: 1 },
+            },
+          },
+          { $sort: { total: -1 } },
+        ])
+        .toArray(),
+      transactionsCollection
+        .aggregate([
+          { $match: successPaymentMatch },
+          {
+            $project: {
+              amount: { $ifNull: ["$amount", 0] },
+              date: transactionDateExpr,
+            },
+          },
+          {
+            $match: {
+              date: { $ne: null, $gte: seriesStart },
+            },
+          },
+          {
+            $group: {
+              _id: { $dateToString: { format: "%Y-%m", date: "$date" } },
+              revenue: { $sum: "$amount" },
+            },
+          },
+          { $sort: { _id: 1 } },
+        ])
+        .toArray(),
+      appointmentsCollection
+        .aggregate([
+          {
+            $group: {
+              _id: {
+                $toLower: { $ifNull: ["$status", "pending"] },
+              },
+              count: { $sum: 1 },
+            },
+          },
+        ])
+        .toArray(),
+      appointmentsCollection
+        .aggregate([
+          {
+            $project: {
+              specialty: {
+                $cond: [
+                  {
+                    $in: [
+                      { $ifNull: ["$department", ""] },
+                      ["", null],
+                    ],
+                  },
+                  "Unspecified",
+                  { $ifNull: ["$department", "Unspecified"] },
+                ],
+              },
+            },
+          },
+          { $group: { _id: "$specialty", count: { $sum: 1 } } },
+          { $sort: { count: -1, _id: 1 } },
+          { $limit: 5 },
+        ])
+        .toArray(),
+    ]);
+
+    const failed = settled.find((entry) => entry.status === "rejected");
+
+    if (failed) throw failed.reason;
+
+    const [
+      totalUsers,
+      totalDoctors,
+      pendingApplications,
+      verifiedDoctors,
+      revenueGroups,
+      monthlyRevenueRaw,
+      appointmentStatusRaw,
+      topSpecialtiesRaw,
+    ] = settled.map((entry) => entry.value);
+
+    const revenueByCurrency = revenueGroups.map((group) => ({
+      currency: group._id || "BDT",
+      total: group.total,
+      count: group.count,
+    }));
+
+    const primaryCurrency = revenueByCurrency[0] || {
+      currency: "BDT",
+      total: 0,
+      count: 0,
+    };
+
+    // Twelve calendar months (oldest first) so the chart never relies on
+    // fabricated values: months without successful payments stay at zero.
+    const monthlyRevenue = [];
+
+    for (let index = 0; index < 12; index += 1) {
+      const monthDate = new Date(
+        seriesStart.getFullYear(),
+        seriesStart.getMonth() + index,
+        1,
+      );
+      const key = `${monthDate.getFullYear()}-${String(
+        monthDate.getMonth() + 1,
+      ).padStart(2, "0")}`;
+      const match = monthlyRevenueRaw.find((entry) => entry._id === key);
+
+      monthlyRevenue.push({
+        key,
+        month: monthDate.toLocaleString("en-US", { month: "short" }),
+        revenue: match ? match.revenue : 0,
+      });
+    }
+
+    const statusCounts = {
+      pending: 0,
+      confirmed: 0,
+      completed: 0,
+      cancelled: 0,
+    };
+    let totalAppointments = 0;
+
+    for (const entry of appointmentStatusRaw) {
+      const status = normalizeAppointmentStatus(entry._id);
+      statusCounts[status] = (statusCounts[status] || 0) + entry.count;
+      totalAppointments += entry.count;
+    }
+
+    const appointmentStatus = Object.entries(statusCounts).map(
+      ([status, count]) => ({ status, count }),
+    );
+
+    const topSpecialties = topSpecialtiesRaw.map((entry) => ({
+      name: entry._id || "Unspecified",
+      count: entry.count,
+    }));
+
+    const summary = {
+      revenue: primaryCurrency.total,
+      revenueCurrency: primaryCurrency.currency,
+      revenueTransactions: primaryCurrency.count,
+      revenueByCurrency,
+      totalUsers,
+      totalDoctors,
+      pendingApplications,
+      verifiedDoctors,
+      totalAppointments,
+      activeAppointments: statusCounts.pending + statusCounts.confirmed,
+      completedAppointments: statusCounts.completed,
+    };
+
+    res.status(200).json({
+      success: true,
+      message: "Admin overview retrieved successfully",
+      data: {
+        summary,
+        monthlyRevenue,
+        appointmentStatus,
+        topSpecialties,
+        generatedAt: now.toISOString(),
+      },
+    });
+  } catch (error) {
+    console.error("Get admin overview error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Failed to retrieve the platform overview",
+    });
+  }
+};
+
+// ======================================
+// DOCTOR MANAGEMENT
+// GET /admin/doctors, GET /admin/doctors/pending, GET /admin/doctors/:id
+// ======================================
+
+const getAdminDoctors = async (req, res) => {
+  try {
+    if (
+      !validateFilter(
+        res,
+        req.query.verificationStatus,
+        ["pending", "approved", "rejected"],
+        "verificationStatus",
+      ) ||
+      !validateFilter(
+        res,
+        req.query.accountStatus,
+        ["active", "suspended"],
+        "accountStatus",
+      )
+    ) {
+      return;
+    }
+
+    const { page, limit, skip } = parsePagination(req.query);
+    const query = buildDoctorListQuery(req.query);
+
+    const [doctors, total] = await Promise.all([
+      userCollection
+        .find(query)
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .toArray(),
+      userCollection.countDocuments(query),
+    ]);
+
+    res.status(200).json({
+      success: true,
+      message: "Doctors retrieved successfully",
+      data: {
+        doctors: doctors.map(serializeAdminDoctor),
+        pagination: buildPagination(total, page, limit),
+      },
+    });
+  } catch (error) {
+    console.error("Get admin doctors error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Failed to retrieve doctors",
+    });
+  }
+};
+
+const getPendingDoctors = async (req, res) => {
+  try {
+    const { page, limit, skip } = parsePagination(req.query);
+    const query = buildDoctorListQuery({
+      ...req.query,
+      verificationStatus: "pending",
+      accountStatus: "",
+    });
+
+    // Oldest applications first so the review queue is fair.
+    const [doctors, total] = await Promise.all([
+      userCollection
+        .find(query)
+        .sort({ createdAt: 1 })
+        .skip(skip)
+        .limit(limit)
+        .toArray(),
+      userCollection.countDocuments(query),
+    ]);
+
+    res.status(200).json({
+      success: true,
+      message: "Pending doctor applications retrieved successfully",
+      data: {
+        doctors: doctors.map(serializeAdminDoctor),
+        pagination: buildPagination(total, page, limit),
+      },
+    });
+  } catch (error) {
+    console.error("Get pending doctors error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Failed to retrieve pending applications",
+    });
+  }
+};
+
+/** Resolves `:id` for doctor routes. Sends the error response and returns null on failure. */
+const findDoctorById = async (req, res) => {
+  const { id } = req.params;
+
+  if (!isObjectIdString(id)) {
+    res.status(400).json({
+      success: false,
+      message: "Invalid doctor ID",
+    });
+    return null;
+  }
+
+  const doctor = await userCollection.findOne({
+    _id: { $in: objectIdVariants(id) },
+  });
+
+  if (!doctor || String(doctor.role || "").trim().toLowerCase() !== "doctor") {
+    res.status(404).json({
+      success: false,
+      message: "Doctor not found",
+    });
+    return null;
+  }
+
+  return doctor;
+};
+
+const getAdminDoctor = async (req, res) => {
+  try {
+    const doctor = await findDoctorById(req, res);
+
+    if (!doctor) return;
+
+    res.status(200).json({
+      success: true,
+      message: "Doctor retrieved successfully",
+      data: { doctor: serializeAdminDoctor(doctor) },
+    });
+  } catch (error) {
+    console.error("Get admin doctor error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Failed to retrieve the doctor",
+    });
+  }
+};
+
+// ======================================
+// APPROVE / REJECT APPLICATION
+// PATCH /admin/doctors/:id/approve, PATCH /admin/doctors/:id/reject
+// ======================================
+
+const approveDoctorApplication = async (req, res) => {
+  try {
+    const doctor = await findDoctorById(req, res);
+
+    if (!doctor) return;
+
+    if (normalizeVerificationStatus(doctor.verificationStatus) === "approved") {
+      return res.status(409).json({
+        success: false,
+        message: "This application is already approved",
+      });
+    }
+
+    const now = new Date();
+
+    const updated = await userCollection.findOneAndUpdate(
+      { _id: doctor._id },
+      {
+        $set: {
+          verificationStatus: "approved",
+          verifiedSpecialist: true,
+          reviewedAt: now,
+          reviewedBy: req.admin.adminId,
+          rejectionReason: null,
+          updatedAt: now,
+        },
+      },
+      { returnDocument: "after" },
+    );
+
+    res.status(200).json({
+      success: true,
+      message: "Doctor application approved successfully",
+      data: { doctor: serializeAdminDoctor(updated) },
+    });
+  } catch (error) {
+    console.error("Approve doctor error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Failed to approve the application",
+    });
+  }
+};
+
+const rejectDoctorApplication = async (req, res) => {
+  try {
+    const reason = String(req.body?.reason ?? "").trim();
+
+    if (reason.length < 5) {
+      return res.status(400).json({
+        success: false,
+        message: "A rejection reason is required (at least 5 characters).",
+      });
+    }
+
+    const doctor = await findDoctorById(req, res);
+
+    if (!doctor) return;
+
+    if (normalizeVerificationStatus(doctor.verificationStatus) === "rejected") {
+      return res.status(409).json({
+        success: false,
+        message: "This application has already been rejected",
+      });
+    }
+
+    const now = new Date();
+
+    const updated = await userCollection.findOneAndUpdate(
+      { _id: doctor._id },
+      {
+        $set: {
+          verificationStatus: "rejected",
+          verifiedSpecialist: false,
+          rejectionReason: reason,
+          reviewedAt: now,
+          reviewedBy: req.admin.adminId,
+          updatedAt: now,
+        },
+      },
+      { returnDocument: "after" },
+    );
+
+    res.status(200).json({
+      success: true,
+      message: "Doctor application rejected",
+      data: { doctor: serializeAdminDoctor(updated) },
+    });
+  } catch (error) {
+    console.error("Reject doctor error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Failed to reject the application",
+    });
+  }
+};
+
+// ======================================
+// VERIFIED SPECIALIST BADGE
+// PATCH /admin/doctors/:id/verification
+// ======================================
+
+const updateDoctorVerificationBadge = async (req, res) => {
+  try {
+    const { enabled } = req.body ?? {};
+
+    if (typeof enabled !== "boolean") {
+      return res.status(400).json({
+        success: false,
+        message: "A boolean `enabled` value is required",
+      });
+    }
+
+    const doctor = await findDoctorById(req, res);
+
+    if (!doctor) return;
+
+    if (
+      enabled &&
+      normalizeVerificationStatus(doctor.verificationStatus) !== "approved"
+    ) {
+      return res.status(400).json({
+        success: false,
+        message:
+          "Only approved doctors can display the verified specialist badge",
+      });
+    }
+
+    if ((doctor.verifiedSpecialist === true) === enabled) {
+      return res.status(409).json({
+        success: false,
+        message: enabled
+          ? "The verified specialist badge is already enabled"
+          : "The verified specialist badge is already disabled",
+      });
+    }
+
+    const now = new Date();
+
+    const updated = await userCollection.findOneAndUpdate(
+      { _id: doctor._id },
+      {
+        $set: {
+          verifiedSpecialist: enabled,
+          badgeReviewedAt: now,
+          badgeReviewedBy: req.admin.adminId,
+          updatedAt: now,
+        },
+      },
+      { returnDocument: "after" },
+    );
+
+    res.status(200).json({
+      success: true,
+      message: enabled
+        ? "Verified specialist badge enabled"
+        : "Verified specialist badge disabled",
+      data: { doctor: serializeAdminDoctor(updated) },
+    });
+  } catch (error) {
+    console.error("Update verification badge error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Failed to update the verification badge",
+    });
+  }
+};
+
+// ======================================
+// SUSPEND / REACTIVATE DOCTOR
+// PATCH /admin/doctors/:id/status
+// ======================================
+
+const updateDoctorAccountStatus = async (req, res) => {
+  try {
+    const status = String(req.body?.status ?? "").trim().toLowerCase();
+    const reason = String(req.body?.reason ?? "").trim();
+
+    if (!["active", "suspended"].includes(status)) {
+      return res.status(400).json({
+        success: false,
+        message: "Status must be either `active` or `suspended`",
+      });
+    }
+
+    if (status === "suspended" && reason.length < 5) {
+      return res.status(400).json({
+        success: false,
+        message: "A suspension reason is required (at least 5 characters).",
+      });
+    }
+
+    const doctor = await findDoctorById(req, res);
+
+    if (!doctor) return;
+
+    const currentlySuspended = isDoctorSuspended(doctor);
+
+    if ((status === "suspended") === currentlySuspended) {
+      return res.status(409).json({
+        success: false,
+        message: currentlySuspended
+          ? "This doctor account is already suspended"
+          : "This doctor account is already active",
+      });
+    }
+
+    const now = new Date();
+
+    const update =
+      status === "suspended"
+        ? {
+            $set: {
+              accountStatus: "suspended",
+              suspensionReason: reason,
+              suspendedAt: now,
+              suspendedBy: req.admin.adminId,
+              updatedAt: now,
+            },
+          }
+        : {
+            $set: {
+              accountStatus: "active",
+              reactivatedAt: now,
+              reactivatedBy: req.admin.adminId,
+              suspensionReason: null,
+              updatedAt: now,
+            },
+          };
+
+    // Only the account flag changes: existing appointments and slots are
+    // preserved so historical records stay intact.
+    const updated = await userCollection.findOneAndUpdate(
+      { _id: doctor._id },
+      update,
+      { returnDocument: "after" },
+    );
+
+    res.status(200).json({
+      success: true,
+      message:
+        status === "suspended"
+          ? "Doctor account suspended. Existing appointments are preserved."
+          : "Doctor account reactivated",
+      data: { doctor: serializeAdminDoctor(updated) },
+    });
+  } catch (error) {
+    console.error("Update doctor status error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Failed to update the doctor account status",
+    });
+  }
+};
+
+// ======================================
+// USER ROLE MANAGEMENT
+// GET /admin/users, PATCH /admin/users/:id/role
+// ======================================
+
+const buildUserListQuery = (query = {}) => {
+  const conditions = [];
+
+  const search = String(query.search || "").trim();
+
+  if (search) {
+    const pattern = { $regex: escapeRegex(search), $options: "i" };
+    conditions.push({ $or: [{ name: pattern }, { email: pattern }] });
+  }
+
+  const role = String(query.role || "").trim().toLowerCase();
+
+  if (ADMIN_ROLE_VALUES.includes(role)) {
+    conditions.push({ role: { $regex: new RegExp(`^\\s*${role}\\s*$`, "i") } });
+  }
+
+  const accountStatus = String(query.accountStatus || "").trim().toLowerCase();
+
+  if (accountStatus === "suspended") {
+    conditions.push({ accountStatus: { $regex: /^\s*suspended\s*$/i } });
+  } else if (accountStatus === "active") {
+    conditions.push({
+      $or: [
+        { accountStatus: { $regex: /^\s*active\s*$/i } },
+        { accountStatus: { $in: [null, ""] } },
+        { accountStatus: { $exists: false } },
+      ],
+    });
+  }
+
+  return conditions.length ? { $and: conditions } : {};
+};
+
+/** Active (non-suspended) administrator accounts. */
+const countActiveAdmins = () =>
+  userCollection.countDocuments({
+    $and: [
+      { role: { $regex: /^\s*admin\s*$/i } },
+      {
+        $or: [
+          { accountStatus: { $regex: /^\s*active\s*$/i } },
+          { accountStatus: { $in: [null, ""] } },
+          { accountStatus: { $exists: false } },
+        ],
+      },
+    ],
+  });
+
+const getAdminUsers = async (req, res) => {
+  try {
+    if (
+      !validateFilter(res, req.query.role, ADMIN_ROLE_VALUES, "role") ||
+      !validateFilter(
+        res,
+        req.query.accountStatus,
+        ["active", "suspended"],
+        "accountStatus",
+      )
+    ) {
+      return;
+    }
+
+    const { page, limit, skip } = parsePagination(req.query);
+    const query = buildUserListQuery(req.query);
+
+    const [users, total, adminCount] = await Promise.all([
+      userCollection
+        .find(query)
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .toArray(),
+      userCollection.countDocuments(query),
+      countActiveAdmins(),
+    ]);
+
+    res.status(200).json({
+      success: true,
+      message: "Users retrieved successfully",
+      data: {
+        users: users.map(serializeAdminUser),
+        pagination: buildPagination(total, page, limit),
+        adminCount,
+      },
+    });
+  } catch (error) {
+    console.error("Get admin users error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Failed to retrieve users",
+    });
+  }
+};
+
+const updateUserRole = async (req, res) => {
+  try {
+    const role = String(req.body?.role ?? "").trim().toLowerCase();
+
+    if (!ADMIN_ROLE_VALUES.includes(role)) {
+      return res.status(400).json({
+        success: false,
+        message: "Role must be one of: admin, doctor, patient",
+      });
+    }
+
+    const { id } = req.params;
+
+    if (!isObjectIdString(id)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid user ID",
+      });
+    }
+
+    const user = await userCollection.findOne({
+      _id: { $in: objectIdVariants(id) },
+    });
+
+    if (!user) {
+      return res.status(404).json({
+        success: false,
+        message: "User not found",
+      });
+    }
+
+    const currentRole = String(user.role || "").trim().toLowerCase();
+
+    if (currentRole === role) {
+      return res.status(409).json({
+        success: false,
+        message: "This user already has that role",
+      });
+    }
+
+    // Never lock the platform out of its own administration: the last active
+    // administrator cannot be demoted.
+    if (currentRole === "admin" && role !== "admin") {
+      const adminCount = await countActiveAdmins();
+
+      if (adminCount <= 1) {
+        return res.status(409).json({
+          success: false,
+          message:
+            "Cannot change the role of the last active administrator",
+        });
+      }
+    }
+
+    const now = new Date();
+
+    const updated = await userCollection.findOneAndUpdate(
+      { _id: user._id },
+      { $set: { role, updatedAt: now } },
+      { returnDocument: "after" },
+    );
+
+    res.status(200).json({
+      success: true,
+      message: `Role updated to ${role}`,
+      data: { user: serializeAdminUser(updated) },
+    });
+  } catch (error) {
+    console.error("Update user role error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Failed to update the user role",
+    });
+  }
+};
+
+// ======================================
+// APPOINTMENT OVERVIEW
+// GET /admin/appointments
+// ======================================
+
+const APPOINTMENT_STATUS_VARIANTS = {
+  pending: ["pending"],
+  confirmed: ["confirmed"],
+  completed: ["completed"],
+  cancelled: ["cancelled", "canceled"],
+};
+
+/** Day string of an appointment whether `date` is stored as Date or string. */
+const appointmentDayExpr = {
+  $cond: [
+    { $eq: [{ $type: "$date" }, "date"] },
+    { $dateToString: { format: "%Y-%m-%d", date: "$date" } },
+    { $ifNull: ["$date", ""] },
+  ],
+};
+
+const buildAppointmentListQuery = (query = {}) => {
+  const conditions = [];
+
+  const search = String(query.search || "").trim();
+
+  if (search) {
+    const pattern = { $regex: escapeRegex(search), $options: "i" };
+
+    conditions.push({
+      $or: [
+        { patientName: pattern },
+        { doctorName: pattern },
+        { department: pattern },
+        { clinicName: pattern },
+      ],
+    });
+  }
+
+  const status = String(query.status || "").trim().toLowerCase();
+  const statusVariants = APPOINTMENT_STATUS_VARIANTS[status];
+
+  if (statusVariants) {
+    conditions.push({
+      $expr: {
+        $in: [
+          { $toLower: { $ifNull: ["$status", "pending"] } },
+          statusVariants,
+        ],
+      },
+    });
+  }
+
+  const from = isDateOnlyString(query.from) ? query.from : null;
+  const to = isDateOnlyString(query.to) ? query.to : null;
+
+  if (from || to) {
+    const bounds = [{ $ne: [appointmentDayExpr, ""] }];
+
+    if (from) bounds.push({ $gte: [appointmentDayExpr, from] });
+    if (to) bounds.push({ $lte: [appointmentDayExpr, to] });
+
+    conditions.push({ $expr: { $and: bounds } });
+  }
+
+  return conditions.length ? { $and: conditions } : {};
+};
+
+const getAdminAppointments = async (req, res) => {
+  try {
+    if (
+      !validateFilter(
+        res,
+        req.query.status,
+        Object.keys(APPOINTMENT_STATUS_VARIANTS),
+        "status",
+      ) ||
+      !validateDateBound(res, req.query.from, "from") ||
+      !validateDateBound(res, req.query.to, "to")
+    ) {
+      return;
+    }
+
+    const { page, limit, skip } = parsePagination(req.query, 10, 50);
+    const query = buildAppointmentListQuery(req.query);
+
+    const [docs, total, statusRaw] = await Promise.all([
+      appointmentsCollection
+        .find(query)
+        .sort({ createdAt: -1, date: -1 })
+        .skip(skip)
+        .limit(limit)
+        .toArray(),
+      appointmentsCollection.countDocuments(query),
+      appointmentsCollection
+        .aggregate([
+          {
+            $group: {
+              _id: { $toLower: { $ifNull: ["$status", "pending"] } },
+              count: { $sum: 1 },
+            },
+          },
+        ])
+        .toArray(),
+    ]);
+
+    const counts = { all: 0, pending: 0, confirmed: 0, completed: 0, cancelled: 0 };
+
+    for (const entry of statusRaw) {
+      const status = normalizeAppointmentStatus(entry._id);
+      counts[status] = (counts[status] || 0) + entry.count;
+      counts.all += entry.count;
+    }
+
+    const appointments = await enrichAppointments(docs);
+
+    res.status(200).json({
+      success: true,
+      message: "Appointments retrieved successfully",
+      data: {
+        appointments,
+        counts,
+        pagination: buildPagination(total, page, limit),
+      },
+    });
+  } catch (error) {
+    console.error("Get admin appointments error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Failed to retrieve appointments",
+    });
+  }
+};
+
+// ======================================
+// TRANSACTION AUDIT (read-only)
+// GET /admin/transactions
+// ======================================
+
+const PAYMENT_STATUS_FILTERS = {
+  success: PAYMENT_SUCCESS_VALUES,
+  pending: PAYMENT_PENDING_VALUES,
+  failed: PAYMENT_FAILED_VALUES,
+  refunded: ["refunded", "refund"],
+};
+
+const buildTransactionListQuery = (query = {}) => {
+  const conditions = [];
+
+  const search = String(query.search || "").trim();
+
+  if (search) {
+    const pattern = { $regex: escapeRegex(search), $options: "i" };
+
+    conditions.push({
+      $or: [
+        { transactionId: pattern },
+        { tranId: pattern },
+        { transactionID: pattern },
+        { txId: pattern },
+        { patientName: pattern },
+        { payerName: pattern },
+        { userName: pattern },
+        { doctorName: pattern },
+      ],
+    });
+  }
+
+  const status = String(query.paymentStatus || query.status || "")
+    .trim()
+    .toLowerCase();
+  const statusValues = PAYMENT_STATUS_FILTERS[status];
+
+  if (statusValues) {
+    conditions.push({
+      $expr: {
+        $in: [
+          {
+            $toLower: {
+              $ifNull: ["$paymentStatus", { $ifNull: ["$status", ""] }],
+            },
+          },
+          statusValues,
+        ],
+      },
+    });
+  }
+
+  const provider = String(query.provider || "").trim();
+
+  if (provider) {
+    const pattern = { $regex: escapeRegex(provider), $options: "i" };
+
+    conditions.push({
+      $or: [
+        { paymentMethod: pattern },
+        { method: pattern },
+        { gateway: pattern },
+        { provider: pattern },
+      ],
+    });
+  }
+
+  const from = isDateOnlyString(query.from) ? `${query.from}T00:00:00.000Z` : null;
+  const to = isDateOnlyString(query.to) ? `${query.to}T23:59:59.999Z` : null;
+
+  if (from || to) {
+    const dateExpr = {
+      $convert: {
+        input: {
+          $ifNull: [
+            "$paidAt",
+            {
+              $ifNull: [
+                "$paymentDate",
+                { $ifNull: ["$transactionDate", "$createdAt"] },
+              ],
+            },
+          ],
+        },
+        to: "date",
+        onError: null,
+        onNull: null,
+      },
+    };
+
+    const bounds = [{ $ne: [dateExpr, null] }];
+
+    if (from) bounds.push({ $gte: [dateExpr, new Date(from)] });
+    if (to) bounds.push({ $lte: [dateExpr, new Date(to)] });
+
+    conditions.push({ $expr: { $and: bounds } });
+  }
+
+  return conditions.length ? { $and: conditions } : {};
+};
+
+/** Admin-facing transaction row: adds the payer (who actually paid). */
+const serializeAdminTransaction = (doc, context) => {
+  const base = serializeTransaction(doc, context);
+  const payerUser = context.userMap.get(
+    mapKey(doc.patientId ?? doc.userId ?? ""),
+  );
+  const payerName =
+    doc.patientName ||
+    doc.payerName ||
+    doc.userName ||
+    payerUser?.name ||
+    "Unknown payer";
+  const payerEmail =
+    doc.patientEmail || doc.userEmail || payerUser?.email || null;
+
+  return {
+    ...base,
+    payerName,
+    payerEmail,
+    provider: base.paymentMethod,
+    date: base.paymentDate || base.createdAt,
+  };
+};
+
+const enrichAdminTransactions = async (docs) => {
+  if (!docs.length) return [];
+
+  const context = await buildTransactionContext(docs);
+
+  const payerIds = [
+    ...new Set(
+      docs
+        .map((doc) => doc.patientId ?? doc.userId ?? null)
+        .filter((value) => value !== null && value !== undefined && value !== "")
+        .flatMap((value) => objectIdVariants(value)),
+    ),
+  ];
+
+  const payerDocs = payerIds.length
+    ? await userCollection
+        .find({ _id: { $in: payerIds } })
+        .project({ name: 1, email: 1 })
+        .toArray()
+    : [];
+
+  context.userMap = new Map(
+    payerDocs.map((payer) => [mapKey(payer._id), payer]),
+  );
+
+  return docs.map((doc) => serializeAdminTransaction(doc, context));
+};
+
+const getAdminTransactions = async (req, res) => {
+  try {
+    if (
+      !validateFilter(
+        res,
+        req.query.paymentStatus ?? req.query.status,
+        Object.keys(PAYMENT_STATUS_FILTERS),
+        "paymentStatus",
+      ) ||
+      !validateDateBound(res, req.query.from, "from") ||
+      !validateDateBound(res, req.query.to, "to")
+    ) {
+      return;
+    }
+
+    const { page, limit, skip } = parsePagination(req.query, 15, 50);
+    const query = buildTransactionListQuery(req.query);
+
+    const [docs, total] = await Promise.all([
+      transactionsCollection
+        .find(query)
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .toArray(),
+      transactionsCollection.countDocuments(query),
+    ]);
+
+    const transactions = await enrichAdminTransactions(docs);
+
+    res.status(200).json({
+      success: true,
+      message: "Transactions retrieved successfully",
+      data: {
+        transactions,
+        pagination: buildPagination(total, page, limit),
+      },
+    });
+  } catch (error) {
+    console.error("Get admin transactions error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Failed to retrieve transactions",
+    });
+  }
+};
+
+// ======================================
+// PUBLIC DOCTOR DIRECTORY
+// GET /doctors/public
+// ======================================
+//
+// Read-only listing used by the public website. It only returns active
+// accounts with safe profile fields, and includes the verification fields so
+// listings always reflect the latest admin decision (badge on/off, approval
+// state, suspension).
+
+app.get(["/api/doctors/public", "/doctors/public"], async (req, res) => {
+  try {
+    const search = String(req.query.search || "").trim();
+    const conditions = [
+      { role: { $regex: /^\s*doctor\s*$/i } },
+      {
+        $expr: {
+          $ne: [
+            { $toLower: { $ifNull: ["$accountStatus", "active"] } },
+            "suspended",
+          ],
+        },
+      },
+    ];
+
+    if (search) {
+      const pattern = { $regex: escapeRegex(search), $options: "i" };
+
+      conditions.push({
+        $or: [
+          { name: pattern },
+          { department: pattern },
+          { specialtyTitle: pattern },
+          { clinic: pattern },
+        ],
+      });
+    }
+
+    const doctors = await userCollection
+      .find({ $and: conditions })
+      .project({
+        name: 1,
+        image: 1,
+        department: 1,
+        specialtyTitle: 1,
+        clinic: 1,
+        city: 1,
+        consultationFee: 1,
+        verificationStatus: 1,
+        verifiedSpecialist: 1,
+      })
+      .sort({ name: 1 })
+      .limit(50)
+      .toArray();
+
+    res.status(200).json({
+      success: true,
+      message: "Doctors retrieved successfully",
+      data: {
+        doctors: doctors.map((doc) => ({
+          id: String(doc._id),
+          name: doc.name || "Doctor",
+          image: doc.image || null,
+          specialty: doc.department || doc.specialtyTitle || "",
+          specialtyTitle: doc.specialtyTitle || "",
+          clinic: doc.clinic || "",
+          city: doc.city || "",
+          consultationFee: doc.consultationFee || "",
+          verificationStatus: normalizeVerificationStatus(
+            doc.verificationStatus,
+          ),
+          verifiedSpecialist: doc.verifiedSpecialist === true,
+        })),
+      },
+    });
+  } catch (error) {
+    console.error("Get public doctors error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Failed to retrieve doctors",
+    });
+  }
+});
+
+// ======================================
+// ADMIN ROUTES
+// ======================================
+
+app.get(["/api/admin/overview", "/admin/overview"], verifyAdmin, getAdminOverview);
+
+app.get(["/api/admin/doctors", "/admin/doctors"], verifyAdmin, getAdminDoctors);
+
+app.get(
+  ["/api/admin/doctors/pending", "/admin/doctors/pending"],
+  verifyAdmin,
+  getPendingDoctors,
+);
+
+app.get(
+  ["/api/admin/doctors/:id", "/admin/doctors/:id"],
+  verifyAdmin,
+  getAdminDoctor,
+);
+
+app.patch(
+  ["/api/admin/doctors/:id/approve", "/admin/doctors/:id/approve"],
+  verifyAdmin,
+  approveDoctorApplication,
+);
+
+app.patch(
+  ["/api/admin/doctors/:id/reject", "/admin/doctors/:id/reject"],
+  verifyAdmin,
+  rejectDoctorApplication,
+);
+
+app.patch(
+  [
+    "/api/admin/doctors/:id/verification",
+    "/admin/doctors/:id/verification",
+  ],
+  verifyAdmin,
+  updateDoctorVerificationBadge,
+);
+
+app.patch(
+  ["/api/admin/doctors/:id/status", "/admin/doctors/:id/status"],
+  verifyAdmin,
+  updateDoctorAccountStatus,
+);
+
+app.get(["/api/admin/users", "/admin/users"], verifyAdmin, getAdminUsers);
+
+app.patch(
+  ["/api/admin/users/:id/role", "/admin/users/:id/role"],
+  verifyAdmin,
+  updateUserRole,
+);
+
+app.get(
+  ["/api/admin/appointments", "/admin/appointments"],
+  verifyAdmin,
+  getAdminAppointments,
+);
+
+app.get(
+  ["/api/admin/transactions", "/admin/transactions"],
+  verifyAdmin,
+  getAdminTransactions,
 );
 
 // ======================================
