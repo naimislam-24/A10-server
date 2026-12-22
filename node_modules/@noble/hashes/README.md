@@ -1,0 +1,434 @@
+# noble-hashes
+
+Audited & minimal JS implementation of hash functions, MACs and KDFs.
+
+- 🔒 [**Audited**](#security) by an independent security firm
+- 🪶 Minimal: 2.7KB (gzipped) sha256, unused code is excluded from your builds
+- 🏎 Fast: up to 1GB/s on large inputs
+- 🔍 Reliable: differential tests & ACVP vectors, hot loops are generated reproducibly
+- 🦘 Includes SHA, RIPEMD, BLAKE, HMAC, HKDF, PBKDF, Scrypt, Argon2
+
+The library's initial development was funded by [Ethereum Foundation](https://ethereum.org/).
+
+### This library belongs to _noble_ cryptography
+
+> **noble cryptography** — high-security, easily auditable set of contained cryptographic libraries and tools.
+
+- Zero or minimal dependencies
+- PGP-signed releases and transparent NPM builds
+- All libraries:
+  [ciphers](https://github.com/paulmillr/noble-ciphers),
+  [curves](https://github.com/paulmillr/noble-curves),
+  [hashes](https://github.com/paulmillr/noble-hashes),
+  [post-quantum](https://github.com/paulmillr/noble-post-quantum),
+  5kb [secp256k1](https://github.com/paulmillr/noble-secp256k1) /
+  [ed25519](https://github.com/paulmillr/noble-ed25519), wasm [awasm-noble](https://github.com/paulmillr/awasm-noble)
+- [Check out the homepage](https://paulmillr.com/noble/)
+  for reading resources, documentation, and apps built with noble
+
+## Usage
+
+> `npm install @noble/hashes`
+
+```js
+// import * from '@noble/hashes'; // Error: use sub-imports, to ensure small app size
+import { sha256 } from '@noble/hashes/sha2.js';
+const hash = sha256(Uint8Array.from([0xca, 0xfe, 0x01, 0x23]));
+```
+
+- [sha2: sha256, sha384, sha512](#sha2-sha256-sha384-sha512-and-others)
+- [sha3: FIPS, SHAKE, Keccak](#sha3-fips-shake-keccak)
+- [sha3-addons: cSHAKE, KMAC, KT128, TurboSHAKE](#sha3-addons-cshake-kmac-kt128-turboshake)
+- [blake1, blake2, blake3](#blake1-blake2-blake3)
+- [legacy: sha1, md5, ripemd160](#legacy-sha1-md5-ripemd160)
+- MACs: [hmac](#hmac) | [kmac](#sha3-addons-cshake-kmac-kt128-turboshake) | [blake3 key mode](#blake1-blake2-blake3)
+- KDFs: [hkdf](#hkdf) | [pbkdf2](#pbkdf2) | [scrypt](#scrypt) | [argon2](#argon2) | [eskdf](#eskdf)
+- [webcrypto: friendly wrapper](#webcrypto-friendly-wrapper)
+- [utils](#utils)
+- [Security](#security) | [Speed](#speed) | [License](#license)
+
+### Implementations
+
+Hash functions:
+
+- `sha256()`: receive & return `Uint8Array`
+- `sha256.create().update(a).update(b).digest()`: support partial updates
+- `blake3.create({ context: 'e', dkLen: 32 })`: can have options
+- support little-endian architecture; also experimentally big-endian
+- can hash up to 4GB per chunk, with any amount of chunks
+
+#### sha2: sha256, sha384, sha512 and others
+
+```typescript
+import { sha224, sha256, sha384, sha512, sha512_224, sha512_256 } from '@noble/hashes/sha2.js';
+const res = sha256(Uint8Array.from([0xbc]));
+```
+
+
+#### sha3: FIPS, SHAKE, Keccak
+
+```typescript
+import {
+  sha3_224, sha3_256, sha3_384, sha3_512,
+  keccak_224, keccak_256, keccak_384, keccak_512,
+  shake128, shake256,
+} from '@noble/hashes/sha3.js';
+const s = sha3_256(Uint8Array.from([0x10, 0x20, 0x30]));
+const shka = shake128(Uint8Array.from([0x10]), { dkLen: 512 });
+const shkb = shake256(Uint8Array.from([0x30]), { dkLen: 512 });
+```
+
+#### sha3-addons: cSHAKE, KMAC, KT128, TurboSHAKE
+
+```typescript
+import {
+  cshake128, cshake256, kt128, kt256,
+  keccakprg, kmac128, kmac256,
+  parallelhash256, tuplehash256,
+  turboshake128, turboshake256,
+} from '@noble/hashes/sha3-addons.js';
+const data = Uint8Array.from([0x10, 0x20, 0x30]);
+const ec = cshake128(data, { personalization: new TextEncoder().encode('def') });
+const et = turboshake256(data, { D: 0x05 });
+// tuplehash(['ab', 'c']) !== tuplehash(['a', 'bc']) !== tuplehash([data])
+const eu = tuplehash256([new TextEncoder().encode('ab'), new TextEncoder().encode('c')]);
+// Not parallel in JS (similar to blake3 / kt128), added for compat
+const ep = parallelhash256(data, { blockLen: 8 });
+const ek = kmac256(Uint8Array.from([0xca]), data);
+const ekt = kt128(data);
+const p = keccakprg(254);
+p.addEntropy();
+const rand1b = p.randomBytes(32);
+```
+
+Allocating Keccak-family and BLAKE3 outputs are limited to fewer than 512 MiB per call.
+KeccakPRG `randomBytes()` uses the same limit. Use `digestInto()` or `xofInto()`
+with caller-provided buffers for larger outputs, as supported by the algorithm.
+
+#### blake1, blake2, blake3
+
+```typescript
+import { blake224, blake256, blake384, blake512 } from '@noble/hashes/blake1.js';
+import { blake2b, blake2s } from '@noble/hashes/blake2.js';
+import { blake3 } from '@noble/hashes/blake3.js';
+const ab = Uint8Array.from([0x01]);
+blake256(ab);
+
+// blake2 advanced usage
+const txt = new TextEncoder();
+blake2s(ab, { key: new Uint8Array(32) }); // blake2b keys can be 64 bytes
+blake2s(ab, { personalization: txt.encode('pers1234') }); // 16 bytes for blake2b
+blake2s(ab, { salt: txt.encode('salt1234') }); // 16 bytes for blake2b
+
+// blake3 advanced usage
+blake3(ab, { dkLen: 256 });
+blake3(ab, { key: new Uint8Array(32) });
+blake3(ab, { context: txt.encode('application-name') });
+```
+
+#### legacy: sha1, md5, ripemd160
+
+```typescript
+import { md5, ripemd160, sha1 } from '@noble/hashes/legacy.js';
+const h = sha1(Uint8Array.from([0x10, 0x20, 0x30]));
+```
+
+#### hmac
+
+```typescript
+import { hmac } from '@noble/hashes/hmac.js';
+import { sha256 } from '@noble/hashes/sha2.js';
+const key = new Uint8Array(32).fill(1);
+const msg = new Uint8Array(32).fill(2);
+const mac1 = hmac(sha256, key, msg);
+const mac2 = hmac.create(sha256, key).update(msg).digest();
+```
+
+#### hkdf
+
+```typescript
+import { hkdf } from '@noble/hashes/hkdf.js';
+import { randomBytes } from '@noble/hashes/utils.js';
+import { sha256 } from '@noble/hashes/sha2.js';
+const inputKey = randomBytes(32);
+const salt = randomBytes(32);
+const info = new TextEncoder().encode('application-key');
+const hk1 = hkdf(sha256, inputKey, salt, info, 32);
+
+// == same as
+import { extract, expand } from '@noble/hashes/hkdf.js';
+const prk = extract(sha256, inputKey, salt);
+const hk2 = expand(sha256, prk, info, 32);
+```
+
+#### pbkdf2
+
+```typescript
+import { pbkdf2, pbkdf2Async } from '@noble/hashes/pbkdf2.js';
+import { sha256 } from '@noble/hashes/sha2.js';
+const pbkey1 = pbkdf2(sha256, 'password', 'salt', { c: 524288, dkLen: 32 });
+const pbkey2 = await pbkdf2Async(sha256, 'password', 'salt', { c: 524288, dkLen: 32 });
+const pbkey3 = await pbkdf2Async(sha256, Uint8Array.from([1, 2, 3]), Uint8Array.from([4, 5, 6]), {
+  c: 524288,
+  dkLen: 32,
+});
+```
+
+#### scrypt
+
+```typescript
+import { scrypt, scryptAsync } from '@noble/hashes/scrypt.js';
+const scr1 = scrypt('password', 'salt', { N: 2 ** 16, r: 8, p: 1, dkLen: 32 });
+const scr2 = await scryptAsync('password', 'salt', { N: 2 ** 16, r: 8, p: 1, dkLen: 32 });
+const scr3 = await scryptAsync(Uint8Array.from([1, 2, 3]), Uint8Array.from([4, 5, 6]), {
+  N: 2 ** 17,
+  r: 8,
+  p: 1,
+  dkLen: 32,
+  onProgress(percentage) {
+    console.log('progress', percentage);
+  },
+  // maxmem: 128 * 8 * (2 ** 17 + 1 + 1), // 128 * r * (N + p + 1)
+});
+```
+
+- `N, r, p` are work factors. It is common to only adjust N, while keeping `r: 8, p: 1`.
+  See [the blog post](https://blog.filippo.io/the-scrypt-parameters/).
+  JS doesn't support parallelization, making increasing `p` meaningless.
+- `dkLen` is the length of output bytes e.g. `32` or `64`
+- `onProgress` can be used with async version of the function to report progress to a user.
+- `maxmem` limits the scrypt workspace (`128 * r * (N + p + 1)` bytes) and the derived key (`dkLen` bytes) separately. It defaults to `1 GiB + 2 KiB` (`2**30 + 2**11`), enough for `N: 2**20, r: 8, p: 1`.
+
+#### argon2
+
+```ts
+import { argon2d, argon2i, argon2id } from '@noble/hashes/argon2.js';
+// Defaults to t=3, m=1GiB (specified in KiB), p=1, and a 1GiB maxmem limit.
+const arg1 = argon2id('password', 'saltsalt');
+```
+
+Argon2 checks the rounded working matrix and tag separately against `maxmem`. The PBKDF2,
+scrypt and Argon2 `dkLen` limits are below 512 MiB. Applications that accept KDF settings
+from elsewhere should set work and output limits appropriate to their resource budget.
+
+> [!WARNING]
+> Argon2 can't be fast in JS, because there is no fast Uint64Array.
+> It is suggested to use [Scrypt](#scrypt) instead.
+> Being 5x slower than native code means brute-forcing attackers have bigger advantage.
+
+#### eskdf
+
+```ts
+import { eskdf } from '@noble/hashes/eskdf.js';
+const kdf = await eskdf('example-university', 'beginning-new-example');
+console.log(kdf.fingerprint);
+const key = kdf.deriveChildKey('aes', 0);
+kdf.expire();
+```
+
+Experimental KDF for deriving application-specific child keys from a username + password pair,
+built on scrypt, pbkdf2 and hkdf with fixed work factors.
+Non-standard: prefer [scrypt](#scrypt) or [argon2](#argon2) for new designs.
+
+#### webcrypto: friendly wrapper
+
+```js
+import { sha256, sha384, sha512, hmac, hkdf, pbkdf2 } from '@noble/hashes/webcrypto.js';
+import { randomBytes } from '@noble/hashes/utils.js';
+const whash = await sha256(Uint8Array.from([0xca, 0xfe, 0x01, 0x23]));
+
+const key = new Uint8Array(32).fill(1);
+const msg = new Uint8Array(32).fill(2);
+const wmac = await hmac(sha256, key, msg);
+
+const inputKey = randomBytes(32);
+const salt = randomBytes(32);
+const info = new TextEncoder().encode('application-key');
+const hk1 = await hkdf(sha256, inputKey, salt, info, 32);
+
+const pbkey1 = await pbkdf2(sha256, 'password', 'salt', { c: 524288, dkLen: 32 });
+```
+
+A thin wrapper over built-in `crypto.subtle`, mirroring the noble-hashes API and validating
+inputs, in just 30+ lines of code. Webcrypto methods are always async.
+
+#### utils
+
+```typescript
+import { bytesToHex as toHex, randomBytes } from '@noble/hashes/utils.js';
+console.log(toHex(randomBytes(32)));
+```
+
+- `bytesToHex` will convert `Uint8Array` to a hex string
+- `randomBytes(bytes)` will produce cryptographically secure random `Uint8Array` of length `bytes`
+
+### Specs
+
+- SHA2: [RFC 6234](https://datatracker.ietf.org/doc/html/rfc6234)
+- SHA2-512/256: [pdf](https://eprint.iacr.org/2010/548.pdf)
+- SHA3: [FIPS-202](https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.202.pdf)
+- SHA3-addons: [NIST SP 800-185](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-185.pdf)
+- SHA3-addons KT128 (KangarooTwelve 🦘, K12) / TurboSHAKE: [RFC 9861](https://datatracker.ietf.org/doc/rfc9861/)
+- BLAKE1: [pdf](https://www.aumasson.jp/blake/blake.pdf)
+- BLAKE2: [RFC 7693](https://datatracker.ietf.org/doc/html/rfc7693)
+- BLAKE3: [site](https://blake3.io)
+- SHA1: [RFC 3174](https://datatracker.ietf.org/doc/html/rfc3174)
+- MD5: [RFC 1321](https://datatracker.ietf.org/doc/html/rfc1321)
+- RIPEMD160 (ISO/IEC 10118-3)
+- HMAC: [RFC 2104](https://datatracker.ietf.org/doc/html/rfc2104)
+- HKDF: [RFC 5869](https://datatracker.ietf.org/doc/html/rfc5869)
+- PBKDF2: [RFC 8018](https://datatracker.ietf.org/doc/html/rfc8018)
+- Scrypt: [RFC 7914](https://datatracker.ietf.org/doc/html/rfc7914)
+- Argon2: [RFC 9106](https://datatracker.ietf.org/doc/html/rfc9106)
+
+## Security
+
+The library has been audited at version 1.0.0, in Jan 2022, independently, by [Cure53](https://cure53.de).
+
+- PDFs: [website](https://cure53.de/pentest-report_hashing-libs.pdf), [in-repo](./audit/2022-01-05-cure53-audit-nbl2.pdf)
+- The audit has been funded by [Ethereum Foundation](https://ethereum.org/en/) with help of [Nomic Labs](https://nomiclabs.io)
+
+Since 2.5.0, it's being scanned by [Anthropic OSS Scanner](https://github.com/anthropics/oss-scanner).
+
+### Constant-timeness
+
+We're targeting algorithmic constant time. In JavaScript, the JIT compiler
+(and, to a lesser degree, the garbage collector) make it impossible to *guarantee*
+[timing attack](https://en.wikipedia.org/wiki/Timing_attack) resistance:
+the engine may introduce secret-dependent branches or representation changes
+regardless of how the source is written. This applies to every pure-JS
+implementation, including this one. Even compiled languages without GC, such as Rust,
+[can have constant-time code undone by the optimizer](https://www.chosenplaintext.ca/open-source/rust-timing-shield/security).
+If you need strong side-channel guarantees, use audited native implementations
+and keep in mind that JS cannot reliably zeroize secrets in memory.
+
+### Memory dumping
+
+The library shares state buffers between hash function calls. Library-owned working buffers are
+zeroed after use, including mutable UTF-8 copies created from password-KDF string inputs.
+JS strings are immutable and can't be zeroized. `Uint8Array.fill(0)` isn't
+guaranteed to erase anything, and `await` keeps local variables in memory for an unknown
+time. So secrets may stay in memory longer than expected. But an attacker who can read
+process memory has already won, and proving that secrets are erased would take
+memory-dump tests in every runtime.
+
+### Supply chain security
+
+- **Commits** are signed with PGP keys to prevent forgery.
+- **Releases** are made transparently through token-less GitHub CI and Trusted Publishing.
+- **Rare releasing** is practiced to minimize the need for re-audits by end-users.
+- **Dependencies** are minimized and strictly pinned to reduce supply-chain risk.
+- **Dev dependencies** are excluded from end-user installs; they’re only used for development and build steps.
+
+### Randomness
+
+We rely on the built-in
+[`crypto.getRandomValues`](https://developer.mozilla.org/en-US/docs/Web/API/Crypto/getRandomValues),
+which is considered a cryptographically secure PRNG.
+
+Browsers have had weaknesses in the past - and could again - but implementing a userspace CSPRNG is even worse, as there’s no reliable userspace source of high-quality entropy.
+
+### Testing
+
+`npm install && npm run build && npm test` builds the code and runs the main suite.
+
+- **Reference vectors:** NIST CAVP/ACVP (SHA2, SHA3, SHAKE, cSHAKE, KMAC, TupleHash,
+  ParallelHash, HMAC, PBKDF), Keccak team KATs, official BLAKE2 / BLAKE3 vectors,
+  RFC 4231 / 5869 / 2898 / 7914 / 9106 / 9861 for HMAC, HKDF, PBKDF2, scrypt, Argon2,
+  KangarooTwelve & TurboSHAKE
+- **Daily coverage-guided fuzzing:** every day,
+  [noblefuzz](https://github.com/paulmillr/cryptofuzz/)
+  fuzzes the latest commit for ~2 hours. It is guided by branch coverage plus
+  algorithm, length-bucket and block-boundary features, and checks every digest,
+  KDF and Argon2 result against Node/OpenSSL and independent implementations.
+  The corpus persists between runs; failures are saved as replayable reproducers.
+  The fuzzer is itself mutation-tested: it caught 34/34 deliberately injected defect
+  classes in noble-hashes
+- **Property-based tests:** seeded random inputs biased towards block-boundary lengths,
+  plus a stateful model that interleaves `update` / `clone` / `cloneInto` / `xof` /
+  `digestInto` / `destroy` and compares against one-shot hashing
+- **Cross-checks:** outputs are compared against `node:crypto` (including Argon2 via
+  `argon2Sync`) and against independent pure-JS oracles for HKDF, PBKDF2 and ESKDF
+- **Misuse & hardening:** detached buffers, prototype pollution, aliased output buffers,
+  invalid options, use after `destroy`
+- **Algebraic invariants:** e.g. cSHAKE with empty N/S equals SHAKE, HopMAC == KT(KT(...))
+- **Sync/async parity:** every async KDF must produce the same bytes as its sync version
+
+Additional suites (`slow`, `dos`, `acvp`, `kdf` also run daily in CI):
+
+- `npm run test:diff` - differential fuzzing against `2.2.0`, the last release before
+  loop unrolling (`DIFF_RUNS`, `DIFF_SEED` to fuzz longer or reproduce)
+- `npm run test:dos` - timing-based checks that cost grows linearly with input size
+- `npm run test:slow` - multi-hour large-input tests (1GB NIST, 16GB partial updates)
+- `npm run test:acvp` - full ACVP large-data (LDT) vectors
+- `npm run test:kdf` - long-running KDF cases
+- `npm run test:ultra` - RAM-intensive KDF tests
+- `npm run test:ultra:scrypt` - 9–17GB scrypt cases; needs an explicitly provisioned machine
+
+`test/misc` contains generators for optimized Argon2, BLAKE1, BLAKE2, BLAKE3, legacy SHA-1/MD5,
+SHA2, SHA3, and scrypt cores, plus misc helper scripts.
+
+## Speed
+
+```sh
+npm run benchmark
+```
+
+Benchmarks measured on Apple M5 with Node.js 26.
+
+```
+# 32B
+sha256 179 ns
+sha512 654 ns
+sha3_256 450 ns
+sha3_512 499 ns
+kt128 613 ns
+kt256 617 ns
+turboshake128 625 ns
+blake256 390 ns
+blake2b 592 ns
+blake2s 158 ns
+blake3 120 ns
+ripemd160 170 ns
+md5 256 ns
+sha1 267 ns
+hmac(sha256) 1117 ns
+hmac(sha512) 3049 ns
+kmac256 986 ns
+blake3(key) 564 ns
+
+# 1MB
+sha256 x 515 mib/sec
+sha512 x 229 mib/sec
+sha3_256 x 409 mib/sec
+sha3_512 x 234 mib/sec
+kt128 x 770 mib/sec
+kt256 x 661 mib/sec
+turboshake128 x 814 mib/sec
+blake256 x 435 mib/sec
+blake2b x 378 mib/sec
+blake2s x 644 mib/sec
+blake3 x 1.03 gib/sec
+ripemd160 x 636 mib/sec
+md5 x 882 mib/sec
+sha1 x 1.02 gib/sec
+hmac(sha256) x 506 mib/sec
+hmac(sha512) x 224 mib/sec
+kmac256 x 410 mib/sec
+blake3(key) x 1.03 gib/sec
+
+# KDF
+hkdf(sha256) x 385,000 ops/sec @ 2597 ns/op
+blake3(context) x 1,019,000 ops/sec @ 981 ns/op
+pbkdf2(sha256, c: 2 ** 18) x 8 ops/sec @ 113 ms/op
+scrypt(n: 2 ** 19, r: 8, p: 1) x 1 ops/sec @ 621 ms/op
+argon2id(t: 1, m: 128MB) x 6 ops/sec @ 146 ms/op
+```
+
+## License
+
+The MIT License (MIT)
+
+Copyright (c) 2022 Paul Miller [(https://paulmillr.com)](https://paulmillr.com)
+
+See LICENSE file.
