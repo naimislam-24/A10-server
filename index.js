@@ -3378,6 +3378,12 @@ const getAdminTransactions = async (req, res) => {
 app.get(["/api/doctors/public", "/doctors/public"], async (req, res) => {
   try {
     const search = String(req.query.search || "").trim();
+    const department = String(req.query.department || "").trim();
+    const verifiedOnly = ["true", "1", "yes"].includes(
+      String(req.query.verifiedOnly || "")
+        .trim()
+        .toLowerCase(),
+    );
     const conditions = [
       { role: { $regex: /^\s*doctor\s*$/i } },
       {
@@ -3400,6 +3406,20 @@ app.get(["/api/doctors/public", "/doctors/public"], async (req, res) => {
           { specialtyTitle: pattern },
           { clinic: pattern },
         ],
+      });
+    }
+
+    if (department) {
+      conditions.push({
+        department: {
+          $regex: new RegExp(`^\\s*${escapeRegex(department)}\\s*$`, "i"),
+        },
+      });
+    }
+
+    if (verifiedOnly) {
+      conditions.push({
+        verificationStatus: { $regex: /^\s*(approved|verified)\s*$/i },
       });
     }
 
@@ -3430,6 +3450,7 @@ app.get(["/api/doctors/public", "/doctors/public"], async (req, res) => {
           image: doc.image || null,
           specialty: doc.department || doc.specialtyTitle || "",
           specialtyTitle: doc.specialtyTitle || "",
+          department: doc.department || "",
           clinic: doc.clinic || "",
           city: doc.city || "",
           consultationFee: doc.consultationFee || "",
@@ -3446,6 +3467,123 @@ app.get(["/api/doctors/public", "/doctors/public"], async (req, res) => {
     res.status(500).json({
       success: false,
       message: "Failed to retrieve doctors",
+    });
+  }
+});
+
+// ======================================
+// PUBLIC DEPARTMENTS DIRECTORY
+// GET /api/departments
+// ======================================
+//
+// Read-only listing of CareSync's medical departments with the real number of
+// verified doctors in each one. Counts are grouped in MongoDB from the `user`
+// collection and only include active doctor accounts whose `verificationStatus`
+// is approved/verified; pending, rejected and suspended accounts are excluded.
+// Every department is returned (including zero-doctor departments) so the
+// website can render accurate empty states.
+
+const PUBLIC_DEPARTMENTS = [
+  "Cardiology",
+  "Dermatology",
+  "General Medicine",
+  "Neurology",
+  "Orthopedics",
+  "Pediatrics",
+  "Gynecology",
+  "Psychiatry",
+  "Ophthalmology",
+  "Dentistry",
+];
+
+const toDepartmentSlug = (name) =>
+  String(name || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+
+app.get(["/api/departments", "/departments"], async (req, res) => {
+  try {
+    const rows = await userCollection
+      .aggregate([
+        {
+          $match: {
+            role: { $regex: /^\s*doctor\s*$/i },
+            verificationStatus: { $regex: /^\s*(approved|verified)\s*$/i },
+            $expr: {
+              $ne: [
+                { $toLower: { $ifNull: ["$accountStatus", "active"] } },
+                "suspended",
+              ],
+            },
+          },
+        },
+        {
+          $project: {
+            department: {
+              $trim: { input: { $ifNull: ["$department", ""] } },
+            },
+          },
+        },
+        { $match: { department: { $ne: "" } } },
+        {
+          $group: {
+            _id: { $toLower: "$department" },
+            verifiedDoctors: { $sum: 1 },
+            department: { $first: "$department" },
+          },
+        },
+      ])
+      .toArray();
+
+    const countsByDepartment = new Map(
+      rows.map((row) => [
+        String(row._id || "").toLowerCase(),
+        { name: row.department, count: row.verifiedDoctors },
+      ]),
+    );
+
+    const knownKeys = new Set(
+      PUBLIC_DEPARTMENTS.map((name) => name.toLowerCase()),
+    );
+    const departments = PUBLIC_DEPARTMENTS.map((name) => ({
+      name,
+      slug: toDepartmentSlug(name),
+      verifiedDoctors: countsByDepartment.get(name.toLowerCase())?.count ?? 0,
+    }));
+
+    // Any other department stored on a verified doctor's profile is still
+    // surfaced so the directory never hides real specialists.
+    const extras = rows
+      .filter((row) => !knownKeys.has(String(row._id || "").toLowerCase()))
+      .map((row) => ({
+        name: String(row.department || "").trim(),
+        slug: toDepartmentSlug(row.department),
+        verifiedDoctors: row.verifiedDoctors,
+      }))
+      .filter((department) => department.name)
+      .sort((a, b) => a.name.localeCompare(b.name));
+
+    departments.push(...extras);
+
+    res.status(200).json({
+      success: true,
+      message: "Departments retrieved successfully",
+      data: {
+        departments,
+        totalVerifiedDoctors: departments.reduce(
+          (total, department) => total + department.verifiedDoctors,
+          0,
+        ),
+      },
+    });
+  } catch (error) {
+    console.error("Get departments error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Failed to retrieve departments",
     });
   }
 });
