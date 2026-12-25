@@ -4594,6 +4594,110 @@ app.get(
 );
 
 // ======================================
+// FEATURED MEDICAL SPECIALISTS
+// GET /api/featured-doctors
+// ======================================
+//
+// Homepage "Featured Medical Specialists" section: the highest-rated approved
+// doctors that already have at least one patient rating (capped at six).
+// Ratings and review counts come from the real `reviews` collection through
+// the same helpers the public doctor directory uses, so the list always
+// follows the latest reviews and the latest admin verification decisions.
+// Ordering: average rating descending, then total review count descending.
+// Doctors without a single valid patient rating are never returned.
+
+const FEATURED_DOCTOR_LIMIT = 6;
+
+const serializeFeaturedDoctor = (doc, reviewStats) => ({
+  ...serializePublicDoctor(doc, reviewStats, null),
+  hospitalAffiliation:
+    doc.hospitalAffiliation || doc.hospital || doc.clinic || "",
+  experienceYears: toExperienceYears(
+    doc.experienceYears ?? doc.yearsOfExperience ?? doc.experience,
+  ),
+});
+
+app.get(
+  ["/api/featured-doctors", "/featured-doctors"],
+  async (req, res) => {
+    try {
+      // Same eligibility filter as the public directory / departments count:
+      // active (non-suspended) doctors whose verification is approved.
+      const doctors = await userCollection
+        .find({
+          $and: [
+            { role: { $regex: /^\s*doctor\s*$/i } },
+            {
+              verificationStatus: {
+                $regex: /^\s*(approved|verified|active)\s*$/i,
+              },
+            },
+            {
+              $expr: {
+                $ne: [
+                  { $toLower: { $ifNull: ["$accountStatus", "active"] } },
+                  "suspended",
+                ],
+              },
+            },
+          ],
+        })
+        .project({
+          name: 1,
+          image: 1,
+          department: 1,
+          specialtyTitle: 1,
+          clinic: 1,
+          hospitalAffiliation: 1,
+          hospital: 1,
+          city: 1,
+          consultationFee: 1,
+          verificationStatus: 1,
+          verifiedSpecialist: 1,
+          experienceYears: 1,
+          yearsOfExperience: 1,
+          experience: 1,
+        })
+        .toArray();
+
+      const reviewStatsMap = await buildDoctorReviewStats(
+        doctors.map((doc) => String(doc._id)),
+      );
+
+      const featured = doctors
+        .map((doc) => ({
+          doc,
+          stats: reviewStatsMap.get(mapKey(doc._id)) ?? null,
+        }))
+        // `rating` stays null when a doctor has no valid patient rating.
+        .filter(({ stats }) => stats && stats.rating !== null)
+        .sort(
+          (a, b) =>
+            b.stats.rating - a.stats.rating ||
+            b.stats.reviewCount - a.stats.reviewCount,
+        )
+        .slice(0, FEATURED_DOCTOR_LIMIT)
+        .map(({ doc, stats }) => serializeFeaturedDoctor(doc, stats));
+
+      res.status(200).json({
+        success: true,
+        message: "Featured doctors retrieved successfully",
+        data: {
+          doctors: featured,
+        },
+      });
+    } catch (error) {
+      console.error("Get featured doctors error:", error);
+
+      res.status(500).json({
+        success: false,
+        message: "Failed to retrieve featured doctors",
+      });
+    }
+  },
+);
+
+// ======================================
 // PUBLIC DEPARTMENTS DIRECTORY
 // GET /api/departments
 // ======================================
