@@ -51,6 +51,7 @@ const userCollection = db.collection("user");
 const slotsCollection = db.collection("consultationSlots");
 const appointmentsCollection = db.collection("appointments");
 const transactionsCollection = db.collection("transactions");
+const reviewsCollection = db.collection("reviews");
 
 // Keep patient-scoped dashboard queries fast as appointment and transaction data grows.
 const ensurePatientDashboardIndexes = async () => {
@@ -89,8 +90,36 @@ const ensureAdminIndexes = async () => {
   }
 };
 
+// Booking flow indexes: one active booking per consultation slot, fast
+// doctor-scoped booking requests, and ordered public slot/review lookups.
+// The partial unique index is the database-level guard against two active
+// bookings holding the same slot (`bookingActive` is set to false on cancel).
+const ensureBookingIndexes = async () => {
+  try {
+    await Promise.all([
+      appointmentsCollection.createIndex({ doctorId: 1, createdAt: -1 }),
+      appointmentsCollection.createIndex(
+        { slotId: 1 },
+        {
+          unique: true,
+          partialFilterExpression: { bookingActive: true },
+          name: "unique_active_booking_per_slot",
+        },
+      ),
+      slotsCollection.createIndex({ doctorId: 1, date: 1, startTime: 1 }),
+      reviewsCollection.createIndex({ doctorId: 1, createdAt: -1 }),
+    ]);
+  } catch (error) {
+    console.warn(
+      "Could not ensure booking indexes:",
+      error?.message || error,
+    );
+  }
+};
+
 await ensurePatientDashboardIndexes();
 await ensureAdminIndexes();
+await ensureBookingIndexes();
 
 // ======================================
 // Better Auth JWT Verification
@@ -1299,7 +1328,10 @@ const releaseReservedSlot = async (slotIdValue, appointmentId) => {
         _id: { $in: slotVariants },
         status: { $regex: /^\s*booked\s*$/i },
       },
-      { $set: { status: "Available", updatedAt: new Date() } },
+      {
+        $set: { status: "Available", updatedAt: new Date() },
+        $unset: { bookedBy: "", bookedAt: "", appointmentId: "" },
+      },
     );
 
     return result.modifiedCount > 0;
@@ -1414,6 +1446,8 @@ const cancelPatientAppointment = async (req, res) => {
       {
         $set: {
           status: "Cancelled",
+          bookingStatus: "Cancelled",
+          bookingActive: false,
           cancelledAt: now,
           cancelledBy: req.patient.patientId,
           updatedAt: now,
@@ -1865,6 +1899,641 @@ app.get(
   ],
   verifyPatient,
   getPatientDashboardStats,
+);
+
+// ======================================
+// CONSULTATION BOOKING FLOW
+// ======================================
+//
+// Booking lifecycle:
+//   POST /api/bookings              (patient only)  reserves a real slot and
+//                                   creates an appointment Pending/Unpaid.
+//   GET  /api/bookings/:bookingId   (owning patient) payment page summary.
+//   GET  /api/doctor/bookings       (doctor only)   own booking requests.
+//   GET  /api/doctor/bookings/:id   (doctor only)   single own request.
+//   POST /api/payments/verify       placeholder for a future payment gateway.
+//
+// A booking document follows the existing `appointments` conventions (`date`,
+// `mode`, `fee`, `status`, `slotId`, `paymentStatus`) and adds the booking
+// specifics (`bookingStatus`, `bookingActive`, contact/symptom fields).
+
+const formatBookingStatusLabel = (value) => {
+  const status = normalizeAppointmentStatus(value);
+
+  return status.charAt(0).toUpperCase() + status.slice(1);
+};
+
+/** Keeps the real payment state explicit ("Unpaid"/"Paid"/...) for the UI. */
+const formatBookingPaymentStatus = (value) => {
+  const raw = String(value ?? "").trim();
+  const lower = raw.toLowerCase();
+
+  if (!lower || lower === "unpaid") return "Unpaid";
+  if (PAYMENT_SUCCESS_VALUES.includes(lower)) return "Paid";
+  if (PAYMENT_PENDING_VALUES.includes(lower)) return "Pending";
+  if (PAYMENT_FAILED_VALUES.includes(lower)) return "Failed";
+  if (lower === "refunded" || lower === "refund") return "Refunded";
+
+  return raw;
+};
+
+const serializeBooking = (doc, doctor = null) => {
+  const doctorIdValue = doc.doctorId ?? doctor?._id ?? "";
+  const paymentStatusRaw = String(
+    doc.paymentStatus ?? doc.bookingPaymentStatus ?? "Unpaid",
+  ).trim();
+
+  return {
+    id: String(doc._id),
+    bookingId: String(doc._id),
+    patientId:
+      doc.patientId !== null && doc.patientId !== undefined
+        ? String(doc.patientId)
+        : "",
+    patientName: doc.patientName || "Patient",
+    patientEmail: doc.patientEmail || doc.email || "",
+    doctorId: doctorIdValue ? String(doctorIdValue) : "",
+    doctorName: doc.doctorName || doctor?.name || "Doctor",
+    doctorImage: doc.doctorImage || doctor?.image || null,
+    department:
+      doc.department ||
+      doctor?.department ||
+      doctor?.specialtyTitle ||
+      "",
+    clinicName: doc.clinicName || doc.clinic || doctor?.clinic || "",
+    date: toDateOnlyString(doc.date ?? doc.appointmentDate),
+    startTime: doc.startTime || "",
+    endTime: doc.endTime || "",
+    mode: normalizeConsultationMode(doc.mode ?? doc.consultationMode),
+    fee: toNumber(doc.fee ?? doc.consultationFee, 0),
+    currency: String(doc.currency || "BDT").toUpperCase(),
+    contactPhone: doc.contactPhone || doc.phone || "",
+    primarySymptoms: doc.primarySymptoms || doc.symptoms || "",
+    medicalHistory: doc.medicalHistory || "",
+    bookingStatus: formatBookingStatusLabel(
+      doc.bookingStatus ?? doc.status ?? "Pending",
+    ),
+    paymentStatus: formatBookingPaymentStatus(paymentStatusRaw),
+    status: normalizeAppointmentStatus(doc.status ?? doc.bookingStatus),
+    slotId:
+      doc.slotId !== null && doc.slotId !== undefined && doc.slotId !== ""
+        ? String(doc.slotId)
+        : null,
+    createdAt: toIsoString(doc.createdAt),
+    updatedAt: toIsoString(doc.updatedAt),
+    cancelledAt: toIsoString(doc.cancelledAt),
+  };
+};
+
+const isValidContactPhone = (phone) => {
+  if (typeof phone !== "string") return false;
+
+  const trimmed = phone.trim();
+
+  if (!trimmed || trimmed.length > 25) return false;
+  if (!/^\+?[0-9\s\-().]+$/.test(trimmed)) return false;
+
+  const digits = trimmed.replace(/\D/g, "");
+
+  return digits.length >= 7 && digits.length <= 15;
+};
+
+const releaseClaimedSlot = async (slotId, claimToken) => {
+  if (!slotId || !claimToken) return false;
+
+  try {
+    const result = await slotsCollection.updateOne(
+      { _id: slotId, bookingClaimId: claimToken },
+      {
+        $set: { status: "Available", updatedAt: new Date() },
+        $unset: {
+          bookedBy: "",
+          bookedAt: "",
+          appointmentId: "",
+          bookingClaimId: "",
+        },
+      },
+    );
+
+    return result.modifiedCount > 0;
+  } catch (error) {
+    console.error("Release claimed slot error:", error);
+    return false;
+  }
+};
+
+// ======================================
+// CREATE BOOKING
+// POST /api/bookings
+// ======================================
+
+const createBooking = async (req, res) => {
+  let claimedSlot = null;
+  let claimToken = null;
+  let insertedBookingId = null;
+  let finalized = false;
+
+  try {
+    const doctorIdRaw = String(req.body?.doctorId ?? "").trim();
+    const slotIdRaw = String(req.body?.slotId ?? "").trim();
+    const contactPhone = String(req.body?.contactPhone ?? "")
+      .trim()
+      .replace(/\s+/g, " ");
+    const primarySymptoms = String(req.body?.primarySymptoms ?? "").trim();
+    const medicalHistoryRaw = req.body?.medicalHistory;
+    const medicalHistory =
+      typeof medicalHistoryRaw === "string" ? medicalHistoryRaw.trim() : "";
+
+    if (!isObjectIdString(doctorIdRaw) || !isObjectIdString(slotIdRaw)) {
+      return res.status(400).json({
+        success: false,
+        message: "A valid doctor and consultation slot are required",
+      });
+    }
+
+    if (!contactPhone) {
+      return res.status(400).json({
+        success: false,
+        message: "Contact phone is required",
+      });
+    }
+
+    if (!isValidContactPhone(contactPhone)) {
+      return res.status(400).json({
+        success: false,
+        message: "Enter a valid contact phone number",
+      });
+    }
+
+    if (!primarySymptoms) {
+      return res.status(400).json({
+        success: false,
+        message: "Primary symptoms / reason for visit is required",
+      });
+    }
+
+    if (primarySymptoms.length > PUBLIC_BOOKING_FIELD_LIMIT) {
+      return res.status(400).json({
+        success: false,
+        message: "Primary symptoms must be 1000 characters or fewer",
+      });
+    }
+
+    if (
+      medicalHistoryRaw !== undefined &&
+      medicalHistoryRaw !== null &&
+      typeof medicalHistoryRaw !== "string"
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Relevant medical history must be text",
+      });
+    }
+
+    if (medicalHistory.length > PUBLIC_BOOKING_FIELD_LIMIT) {
+      return res.status(400).json({
+        success: false,
+        message: "Relevant medical history must be 1000 characters or fewer",
+      });
+    }
+
+    const doctor = await userCollection.findOne({
+      _id: { $in: objectIdVariants(doctorIdRaw) },
+      role: { $regex: /^\s*doctor\s*$/i },
+    });
+
+    if (!doctor) {
+      return res.status(404).json({
+        success: false,
+        message: "Doctor not found",
+      });
+    }
+
+    if (
+      String(doctor.accountStatus || "")
+        .trim()
+        .toLowerCase() === "suspended"
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: "This doctor account is suspended and cannot accept bookings",
+      });
+    }
+
+    if (!isDoctorApprovedForBooking(doctor)) {
+      return res.status(409).json({
+        success: false,
+        message: "This specialist is not currently accepting bookings",
+      });
+    }
+
+    const slot = await slotsCollection.findOne({
+      _id: { $in: objectIdVariants(slotIdRaw) },
+    });
+
+    if (!slot) {
+      return res.status(404).json({
+        success: false,
+        message: "The selected consultation slot no longer exists",
+      });
+    }
+
+    if (!isOwnedByPatient(doctor._id, slot.doctorId)) {
+      return res.status(400).json({
+        success: false,
+        message: "The selected consultation slot does not belong to this doctor",
+      });
+    }
+
+    if (normalizeSlotStatus(slot.status) !== "available") {
+      return res.status(409).json({
+        success: false,
+        message:
+          "This consultation slot is no longer available. Please choose another slot.",
+      });
+    }
+
+    if (isSlotExpired(slot)) {
+      return res.status(409).json({
+        success: false,
+        message:
+          "This consultation slot has already passed. Please choose another available slot.",
+      });
+    }
+
+    const date = toDateOnlyString(slot.date);
+    const startTime = String(slot.startTime || "").trim();
+    const endTime = String(slot.endTime || "").trim();
+    const mode = normalizeConsultationMode(slot.mode);
+    const fee = toNumber(slot.fee, toNumber(doctor.consultationFee, NaN));
+
+    if (
+      !/^\d{4}-\d{2}-\d{2}$/.test(date) ||
+      !isValidTime(startTime) ||
+      !isValidTime(endTime) ||
+      startTime >= endTime
+    ) {
+      return res.status(409).json({
+        success: false,
+        message: "This consultation slot is invalid or no longer available",
+      });
+    }
+
+    if (!["Online", "In-Person"].includes(mode)) {
+      return res.status(409).json({
+        success: false,
+        message: "This consultation slot has an invalid consultation mode",
+      });
+    }
+
+    if (!Number.isFinite(fee) || fee < 0) {
+      return res.status(409).json({
+        success: false,
+        message: "This consultation slot has an invalid consultation fee",
+      });
+    }
+
+    // Atomically claim the slot so two concurrent requests can never both
+    // pass the availability check: only the request that flips the slot from
+    // "Available" to "Booked" wins; every other caller gets 409.
+    const now = new Date();
+    claimToken = crypto.randomUUID();
+
+    const claimed = await slotsCollection.findOneAndUpdate(
+      {
+        _id: slot._id,
+        doctorId: { $in: objectIdVariants(doctor._id) },
+        status: { $regex: /^\s*available\s*$/i },
+      },
+      {
+        $set: {
+          status: "Booked",
+          bookedBy: req.patient.patientId,
+          bookedAt: now,
+          bookingClaimId: claimToken,
+          updatedAt: now,
+        },
+      },
+      { returnDocument: "after" },
+    );
+
+    if (!claimed || claimed.bookingClaimId !== claimToken) {
+      return res.status(409).json({
+        success: false,
+        message:
+          "This consultation slot is no longer available. Please choose another slot.",
+      });
+    }
+
+    claimedSlot = claimed;
+
+    const bookingDoc = {
+      patientId: req.patient.patientId,
+      patientName: req.patient.name,
+      patientEmail: req.patient.email,
+      doctorId: doctor._id,
+      doctorName: doctor.name || "Doctor",
+      doctorImage: doctor.image || null,
+      department: doctor.department || doctor.specialtyTitle || "",
+      clinicName: slot.clinicId || doctor.clinic || "",
+      date,
+      startTime,
+      endTime,
+      mode,
+      fee,
+      currency: "BDT",
+      slotId: slot._id,
+      contactPhone,
+      primarySymptoms,
+      medicalHistory,
+      status: "Pending",
+      bookingStatus: "Pending",
+      bookingActive: true,
+      paymentStatus: "Unpaid",
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const insertResult = await appointmentsCollection.insertOne(bookingDoc);
+    insertedBookingId = insertResult.insertedId;
+
+    const linked = await slotsCollection.updateOne(
+      {
+        _id: claimed._id,
+        bookingClaimId: claimToken,
+        status: { $regex: /^\s*booked\s*$/i },
+      },
+      {
+        $set: { appointmentId: insertedBookingId, updatedAt: new Date() },
+        $unset: { bookingClaimId: "" },
+      },
+    );
+
+    if (linked.modifiedCount === 0) {
+      await appointmentsCollection
+        .deleteOne({ _id: insertedBookingId })
+        .catch((error) =>
+          console.error("Rollback inserted booking error:", error),
+        );
+      insertedBookingId = null;
+      await releaseClaimedSlot(claimed._id, claimToken);
+      claimedSlot = null;
+
+      return res.status(409).json({
+        success: false,
+        message:
+          "This consultation slot is no longer available. Please choose another slot.",
+      });
+    }
+
+    const serialized = serializeBooking(
+      { ...bookingDoc, _id: insertedBookingId },
+      doctor,
+    );
+
+    finalized = true;
+    claimedSlot = null;
+    insertedBookingId = null;
+
+    return res.status(201).json({
+      success: true,
+      message:
+        "Consultation slot secured. Your booking request is pending payment.",
+      data: {
+        bookingId: serialized.bookingId,
+        booking: serialized,
+      },
+    });
+  } catch (error) {
+    if (!finalized) {
+      if (insertedBookingId) {
+        await appointmentsCollection
+          .deleteOne({ _id: insertedBookingId })
+          .catch((rollbackError) =>
+            console.error("Rollback inserted booking error:", rollbackError),
+          );
+      }
+
+      if (claimedSlot && claimToken) {
+        await releaseClaimedSlot(claimedSlot._id, claimToken);
+      }
+    }
+
+    if (error?.code === 11000) {
+      return res.status(409).json({
+        success: false,
+        message:
+          "This consultation slot has already been booked. Please choose another slot.",
+      });
+    }
+
+    console.error("Create booking error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to create booking",
+    });
+  }
+};
+
+app.post(["/api/bookings", "/bookings"], verifyPatient, createBooking);
+
+// ======================================
+// GET BOOKING (payment page summary, owning patient only)
+// GET /api/bookings/:bookingId
+// ======================================
+
+const getPatientBooking = async (req, res) => {
+  try {
+    const { bookingId } = req.params;
+
+    if (!isObjectIdString(bookingId)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid booking ID",
+      });
+    }
+
+    const booking = await appointmentsCollection.findOne({
+      _id: { $in: objectIdVariants(bookingId) },
+    });
+
+    if (!booking) {
+      return res.status(404).json({
+        success: false,
+        message: "Booking not found",
+      });
+    }
+
+    if (!isOwnedByPatient(req.patient.patientId, booking.patientId)) {
+      return res.status(403).json({
+        success: false,
+        message: "You can only access your own bookings",
+      });
+    }
+
+    const doctorMap = await buildDoctorMap(
+      booking.doctorId ? [String(booking.doctorId)] : [],
+    );
+    const doctor = doctorMap.get(mapKey(booking.doctorId)) || null;
+
+    res.status(200).json({
+      success: true,
+      message: "Booking retrieved successfully",
+      data: {
+        booking: serializeBooking(booking, doctor),
+      },
+    });
+  } catch (error) {
+    console.error("Get booking error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Failed to retrieve booking",
+    });
+  }
+};
+
+app.get(
+  ["/api/bookings/:bookingId", "/bookings/:bookingId"],
+  verifyPatient,
+  getPatientBooking,
+);
+
+// ======================================
+// DOCTOR BOOKING REQUESTS (own bookings only)
+// GET /api/doctor/bookings
+// GET /api/doctor/bookings/:bookingId
+// ======================================
+
+const getDoctorBookings = async (req, res) => {
+  try {
+    const doctorId = req.doctor.doctorId;
+    const docs = await appointmentsCollection
+      .find({ doctorId: { $in: objectIdVariants(doctorId) } })
+      .sort({ createdAt: -1, date: -1, startTime: -1 })
+      .toArray();
+    const doctorMap = await buildDoctorMap([String(doctorId)]);
+    const doctor = doctorMap.get(mapKey(doctorId)) || null;
+    const bookings = docs.map((doc) => serializeBooking(doc, doctor));
+    const stats = {
+      total: bookings.length,
+      pending: 0,
+      confirmed: 0,
+      completed: 0,
+      cancelled: 0,
+      paid: 0,
+      unpaid: 0,
+    };
+
+    for (const booking of bookings) {
+      if (Object.hasOwn(stats, booking.status)) stats[booking.status] += 1;
+      if (booking.paymentStatus === "Paid") stats.paid += 1;
+      else if (booking.paymentStatus === "Unpaid") stats.unpaid += 1;
+    }
+
+    res.status(200).json({
+      success: true,
+      message: "Booking requests retrieved successfully",
+      data: {
+        bookings,
+        total: bookings.length,
+        stats,
+      },
+    });
+  } catch (error) {
+    console.error("Get doctor bookings error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Failed to retrieve booking requests",
+    });
+  }
+};
+
+const getDoctorBookingById = async (req, res) => {
+  try {
+    const { bookingId } = req.params;
+
+    if (!isObjectIdString(bookingId)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid booking ID",
+      });
+    }
+
+    const booking = await appointmentsCollection.findOne({
+      _id: { $in: objectIdVariants(bookingId) },
+    });
+
+    if (!booking) {
+      return res.status(404).json({
+        success: false,
+        message: "Booking request not found",
+      });
+    }
+
+    if (!isOwnedByPatient(req.doctor.doctorId, booking.doctorId)) {
+      return res.status(403).json({
+        success: false,
+        message: "You can only access your own booking requests",
+      });
+    }
+
+    const doctorMap = await buildDoctorMap(
+      booking.doctorId ? [String(booking.doctorId)] : [],
+    );
+    const doctor = doctorMap.get(mapKey(booking.doctorId)) || null;
+
+    res.status(200).json({
+      success: true,
+      message: "Booking request retrieved successfully",
+      data: {
+        booking: serializeBooking(booking, doctor),
+      },
+    });
+  } catch (error) {
+    console.error("Get doctor booking error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Failed to retrieve booking request",
+    });
+  }
+};
+
+app.get(
+  ["/api/doctor/bookings", "/doctor/bookings"],
+  verifyDoctor,
+  getDoctorBookings,
+);
+
+app.get(
+  ["/api/doctor/bookings/:bookingId", "/doctor/bookings/:bookingId"],
+  verifyDoctor,
+  getDoctorBookingById,
+);
+
+// ======================================
+// PAYMENT VERIFICATION PLACEHOLDER
+// POST /api/payments/verify
+// ======================================
+//
+// No payment gateway is connected yet. This endpoint intentionally refuses to
+// change any booking/payment status; a future integration must verify the
+// gateway's server-side signature/webhook before marking a booking Paid and
+// creating a transaction. The frontend never marks a booking as paid.
+
+app.post(
+  ["/api/payments/verify", "/payments/verify"],
+  verifyPatient,
+  async (_req, res) => {
+    res.status(501).json({
+      success: false,
+      message:
+        "Payment verification is not enabled yet. Connect a payment gateway and verify its server callback before marking bookings as paid.",
+    });
+  },
 );
 
 // ======================================
@@ -3366,8 +4035,268 @@ const getAdminTransactions = async (req, res) => {
 };
 
 // ======================================
+// PUBLIC DOCTOR DIRECTORY / PROFILE HELPERS
+// ======================================
+//
+// Slot availability, ratings and profile details are always derived from the
+// real `consultationSlots` / `reviews` / `user` collections. Missing optional
+// profile fields are returned empty so the UI can show an honest empty state
+// instead of fabricated credentials, reviews or availability.
+
+const PUBLIC_BOOKING_FIELD_LIMIT = 1000;
+
+const getDhakaNow = () => {
+  const now = new Date();
+  const date = now.toLocaleDateString("en-CA", {
+    timeZone: "Asia/Dhaka",
+  });
+  const time = now.toLocaleTimeString("en-GB", {
+    timeZone: "Asia/Dhaka",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  });
+
+  return { date, time };
+};
+
+/** A slot is expired once its calendar day is past or its start time passed. */
+const isSlotExpired = (slot, now = getDhakaNow()) => {
+  const date = toDateOnlyString(slot?.date);
+
+  if (!date) return true;
+  if (date < now.date) return true;
+  if (date > now.date) return false;
+
+  const startTime = String(slot?.startTime || "").trim();
+
+  return Boolean(startTime) && startTime <= now.time;
+};
+
+const normalizeSlotStatus = (value) =>
+  String(value ?? "").trim().toLowerCase();
+
+const toStringList = (value) => {
+  if (value === null || value === undefined) return [];
+
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => {
+        if (typeof item === "string") return item.trim();
+        if (item && typeof item === "object") {
+          return String(
+            item.name ||
+              item.title ||
+              item.label ||
+              item.degree ||
+              item.value ||
+              item.text ||
+              "",
+          ).trim();
+        }
+        return String(item ?? "").trim();
+      })
+      .filter(Boolean);
+  }
+
+  if (typeof value === "string") {
+    return value
+      .split(/\r?\n|,|;|\|/)
+      .map((part) => part.trim())
+      .filter(Boolean);
+  }
+
+  return [];
+};
+
+const toPlainText = (value) => {
+  if (value === null || value === undefined) return "";
+  if (typeof value === "string") return value.trim();
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => toPlainText(item))
+      .filter(Boolean)
+      .join("\n");
+  }
+  if (typeof value === "object") {
+    return String(value.text || value.content || value.description || "").trim();
+  }
+  return String(value).trim();
+};
+
+const toExperienceYears = (value) => {
+  if (value === null || value === undefined || value === "") return null;
+
+  const number =
+    typeof value === "number" ? value : Number(String(value).match(/\d+(\.\d+)?/)?.[0]);
+
+  return Number.isFinite(number) && number >= 0 ? number : null;
+};
+
+const getReviewRating = (doc) => {
+  const rating = Number(doc?.rating ?? doc?.stars ?? doc?.score);
+
+  return Number.isFinite(rating) && rating > 0 && rating <= 5 ? rating : null;
+};
+
+const getReviewComment = (doc) => {
+  const raw =
+    doc?.comment ??
+    doc?.review ??
+    doc?.text ??
+    doc?.content ??
+    doc?.feedback ??
+    doc?.message ??
+    "";
+
+  return typeof raw === "string" ? raw.trim() : "";
+};
+
+const summarizeReviews = (docs = []) => {
+  let sum = 0;
+  let rated = 0;
+
+  for (const doc of docs) {
+    const rating = getReviewRating(doc);
+
+    if (rating !== null) {
+      sum += rating;
+      rated += 1;
+    }
+  }
+
+  return {
+    rating: rated ? Math.round((sum / rated) * 10) / 10 : null,
+    reviewCount: docs.length,
+  };
+};
+
+const buildDoctorReviewStats = async (doctorIds = []) => {
+  const queryVariants = doctorIds.flatMap((id) => objectIdVariants(id));
+  const grouped = new Map();
+
+  if (!queryVariants.length) return new Map();
+
+  const docs = await reviewsCollection
+    .find({ doctorId: { $in: queryVariants } })
+    .project({ doctorId: 1, rating: 1, stars: 1, score: 1 })
+    .toArray();
+
+  for (const doc of docs) {
+    const key = mapKey(doc.doctorId);
+    const list = grouped.get(key) || [];
+    list.push(doc);
+    grouped.set(key, list);
+  }
+
+  return new Map(
+    [...grouped.entries()].map(([key, docsForKey]) => [
+      key,
+      summarizeReviews(docsForKey),
+    ]),
+  );
+};
+
+const buildDoctorAvailabilityMap = async (doctorDocs = []) => {
+  const ids = doctorDocs.map((doc) => String(doc._id));
+  const queryVariants = ids.flatMap((id) => objectIdVariants(id));
+  const availability = new Map();
+
+  for (const id of ids) {
+    availability.set(mapKey(id), {
+      modes: [],
+      nextAvailableSlot: null,
+      availableSlotCount: 0,
+    });
+  }
+
+  if (!queryVariants.length) return availability;
+
+  const now = getDhakaNow();
+  const slots = await slotsCollection
+    .find({ doctorId: { $in: queryVariants } })
+    .sort({ date: 1, startTime: 1 })
+    .toArray();
+
+  for (const slot of slots) {
+    const entry = availability.get(mapKey(slot.doctorId));
+
+    if (!entry) continue;
+
+    const date = toDateOnlyString(slot.date);
+
+    if (!date || date < now.date) continue;
+
+    const mode = normalizeConsultationMode(slot.mode);
+
+    if (mode && !entry.modes.includes(mode)) entry.modes.push(mode);
+
+    if (isSlotExpired(slot, now)) continue;
+    if (normalizeSlotStatus(slot.status) !== "available") continue;
+
+    entry.availableSlotCount += 1;
+
+    if (!entry.nextAvailableSlot) {
+      entry.nextAvailableSlot = {
+        id: String(slot._id),
+        date,
+        startTime: slot.startTime || "",
+        endTime: slot.endTime || "",
+        mode,
+      };
+    }
+  }
+
+  return availability;
+};
+
+const serializePublicDoctor = (doc, reviewStats, availability) => {
+  const verificationStatus = normalizeVerificationStatus(doc.verificationStatus);
+
+  return {
+    id: String(doc._id),
+    name: doc.name || "Doctor",
+    image: doc.image || null,
+    specialty: doc.department || doc.specialtyTitle || "",
+    specialtyTitle: doc.specialtyTitle || "",
+    department: doc.department || "",
+    clinic: doc.clinic || "",
+    city: doc.city || "",
+    consultationFee: doc.consultationFee || "",
+    verificationStatus,
+    verified:
+      verificationStatus === "approved" || doc.verifiedSpecialist === true,
+    verifiedSpecialist: doc.verifiedSpecialist === true,
+    rating: reviewStats?.rating ?? null,
+    reviewCount: reviewStats?.reviewCount ?? 0,
+    consultationModes: availability?.modes ?? [],
+    nextAvailableSlot: availability?.nextAvailableSlot ?? null,
+    availableSlotCount: availability?.availableSlotCount ?? 0,
+  };
+};
+
+const findPublicDoctorById = async (id) => {
+  if (!isObjectIdString(id)) return null;
+
+  return userCollection.findOne({
+    _id: { $in: objectIdVariants(id) },
+    role: { $regex: /^\s*doctor\s*$/i },
+    $expr: {
+      $ne: [
+        { $toLower: { $ifNull: ["$accountStatus", "active"] } },
+        "suspended",
+      ],
+    },
+  });
+};
+
+const isDoctorApprovedForBooking = (doc) =>
+  normalizeVerificationStatus(doc?.verificationStatus) === "approved" ||
+  doc?.verifiedSpecialist === true;
+
+// ======================================
 // PUBLIC DOCTOR DIRECTORY
-// GET /doctors/public
+// GET /api/doctors/public
 // ======================================
 //
 // Read-only listing used by the public website. It only returns active
@@ -3440,25 +4369,27 @@ app.get(["/api/doctors/public", "/doctors/public"], async (req, res) => {
       .limit(50)
       .toArray();
 
+    const [reviewStatsMap, availabilityMap] = await Promise.all([
+      buildDoctorReviewStats(doctors.map((doc) => String(doc._id))),
+      buildDoctorAvailabilityMap(doctors),
+    ]);
+
+    const serializeCard = (doc) => {
+      const base = serializePublicDoctor(
+        doc,
+        reviewStatsMap.get(mapKey(doc._id)),
+        availabilityMap.get(mapKey(doc._id)),
+      );
+      const { verified, ...card } = base;
+
+      return card;
+    };
+
     res.status(200).json({
       success: true,
       message: "Doctors retrieved successfully",
       data: {
-        doctors: doctors.map((doc) => ({
-          id: String(doc._id),
-          name: doc.name || "Doctor",
-          image: doc.image || null,
-          specialty: doc.department || doc.specialtyTitle || "",
-          specialtyTitle: doc.specialtyTitle || "",
-          department: doc.department || "",
-          clinic: doc.clinic || "",
-          city: doc.city || "",
-          consultationFee: doc.consultationFee || "",
-          verificationStatus: normalizeVerificationStatus(
-            doc.verificationStatus,
-          ),
-          verifiedSpecialist: doc.verifiedSpecialist === true,
-        })),
+        doctors: doctors.map(serializeCard),
       },
     });
   } catch (error) {
@@ -3470,6 +4401,197 @@ app.get(["/api/doctors/public", "/doctors/public"], async (req, res) => {
     });
   }
 });
+
+// ======================================
+// PUBLIC DOCTOR PROFILE & AVAILABILITY
+// GET /api/doctors/public/:id
+// GET /api/doctors/public/:id/slots
+// ======================================
+//
+// Visitor-facing specialist details. Only non-suspended doctors are returned,
+// and every optional field is read from the doctor's real profile document
+// (empty when the specialist has not filled it in yet).
+
+const serializePublicDoctorDetail = (doc, reviewDocs = []) => {
+  const verificationStatus = normalizeVerificationStatus(doc.verificationStatus);
+  const department = doc.department || "";
+  const specialtyTitle = doc.specialtyTitle || "";
+  const reviewSummary = summarizeReviews(reviewDocs);
+
+  return {
+    id: String(doc._id),
+    name: doc.name || "Doctor",
+    image: doc.image || null,
+    specialty: department || specialtyTitle || "",
+    specialtyTitle,
+    department,
+    clinic: doc.clinic || "",
+    hospitalAffiliation:
+      doc.hospitalAffiliation || doc.hospital || doc.clinic || "",
+    city: doc.city || "",
+    consultationFee: doc.consultationFee || "",
+    verificationStatus,
+    verified:
+      verificationStatus === "approved" || doc.verifiedSpecialist === true,
+    verifiedSpecialist: doc.verifiedSpecialist === true,
+    registrationNumber: String(
+      doc.licenseNumber ||
+        doc.medicalRegistrationNumber ||
+        doc.registrationNumber ||
+        "",
+    ).trim(),
+    experienceYears: toExperienceYears(
+      doc.experienceYears ?? doc.yearsOfExperience ?? doc.experience,
+    ),
+    languages: toStringList(doc.languages ?? doc.spokenLanguages),
+    biography: toPlainText(doc.biography ?? doc.bio ?? doc.about),
+    clinicalExpertise: toStringList(
+      doc.clinicalExpertise ?? doc.expertise,
+    ),
+    areasOfSpecialization: toStringList(
+      doc.areasOfSpecialization ??
+        doc.specializations ??
+        doc.areaOfSpecialization,
+    ),
+    qualifications: toStringList(
+      doc.qualifications ?? doc.medicalQualifications ?? doc.education,
+    ),
+    certifications: toStringList(
+      doc.certifications ?? doc.certificates ?? doc.boardCertifications,
+    ),
+    rating: reviewSummary.rating,
+    reviewCount: reviewSummary.reviewCount,
+  };
+};
+
+const serializePublicReview = (doc) => ({
+  id: String(doc._id),
+  reviewerName:
+    String(
+      doc.patientName ||
+        doc.reviewerName ||
+        doc.authorName ||
+        doc.name ||
+        "Patient",
+    ).trim() || "Patient",
+  rating: getReviewRating(doc),
+  comment: getReviewComment(doc),
+  createdAt: toIsoString(doc.createdAt ?? doc.date ?? doc.reviewedAt),
+});
+
+const getPublicDoctorReviews = async (doctorId) =>
+  reviewsCollection
+    .find({ doctorId: { $in: objectIdVariants(doctorId) } })
+    .sort({ createdAt: -1 })
+    .limit(100)
+    .toArray();
+
+app.get(
+  ["/api/doctors/public/:id/slots", "/doctors/public/:id/slots"],
+  async (req, res) => {
+    try {
+      const doctor = await findPublicDoctorById(req.params.id);
+
+      if (!doctor) {
+        return res.status(404).json({
+          success: false,
+          message: "Doctor not found",
+        });
+      }
+
+      const now = getDhakaNow();
+      const fallbackFee = toNumber(doctor.consultationFee, 0);
+      const slots = await slotsCollection
+        .find({ doctorId: { $in: objectIdVariants(doctor._id) } })
+        .sort({ date: 1, startTime: 1 })
+        .toArray();
+      const publicSlots = slots
+        .map((slot) => {
+          const statusRaw = String(slot.status ?? "").trim().toLowerCase();
+          const expired = isSlotExpired(slot, now);
+          const status =
+            statusRaw === "booked"
+              ? "Booked"
+              : expired
+                ? "Expired"
+                : statusRaw === "available"
+                  ? "Available"
+                  : "Unavailable";
+
+          return {
+            id: String(slot._id),
+            doctorId: String(slot.doctorId ?? doctor._id),
+            date: toDateOnlyString(slot.date),
+            startTime: slot.startTime || "",
+            endTime: slot.endTime || "",
+            mode: normalizeConsultationMode(slot.mode),
+            fee: toNumber(slot.fee, fallbackFee),
+            status,
+            isExpired: expired,
+            isBookable: status === "Available",
+          };
+        })
+        .filter((slot) => slot.date)
+        .sort((a, b) =>
+          `${a.date}T${a.startTime}`.localeCompare(`${b.date}T${b.startTime}`),
+        );
+
+      res.status(200).json({
+        success: true,
+        message: "Doctor consultation slots retrieved successfully",
+        data: {
+          doctorId: String(doctor._id),
+          slots: publicSlots,
+        },
+      });
+    } catch (error) {
+      console.error("Get public doctor slots error:", error);
+
+      res.status(500).json({
+        success: false,
+        message: "Failed to retrieve doctor consultation slots",
+      });
+    }
+  },
+);
+
+app.get(
+  ["/api/doctors/public/:id", "/doctors/public/:id"],
+  async (req, res) => {
+    try {
+      const doctor = await findPublicDoctorById(req.params.id);
+
+      if (!doctor) {
+        return res.status(404).json({
+          success: false,
+          message: "Doctor not found",
+        });
+      }
+
+      const reviewDocs = await getPublicDoctorReviews(doctor._id);
+      const doctorDetail = serializePublicDoctorDetail(doctor, reviewDocs);
+      const reviews = reviewDocs
+        .filter((doc) => getReviewComment(doc))
+        .map(serializePublicReview);
+
+      res.status(200).json({
+        success: true,
+        message: "Doctor profile retrieved successfully",
+        data: {
+          doctor: doctorDetail,
+          reviews,
+        },
+      });
+    } catch (error) {
+      console.error("Get public doctor profile error:", error);
+
+      res.status(500).json({
+        success: false,
+        message: "Failed to retrieve doctor profile",
+      });
+    }
+  },
+);
 
 // ======================================
 // PUBLIC DEPARTMENTS DIRECTORY
