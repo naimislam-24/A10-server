@@ -339,6 +339,71 @@ const verifyDoctor = async (req, res, next) => {
 };
 
 // ======================================
+// Signed-in User Verification (any role)
+// ======================================
+
+/**
+ * Resolves the Better Auth JWT to the caller's own record in `user`. Used by
+ * profile settings endpoints where every role (patient, doctor, admin) may
+ * read and update only their own profile.
+ */
+const verifyAuthenticatedUser = async (req, res, next) => {
+  try {
+    const authorization = req.headers.authorization || "";
+    const bearerMatch = authorization.match(/^Bearer\s+(.+)$/i);
+
+    if (!bearerMatch) {
+      return res.status(401).json({
+        success: false,
+        message: "Authentication required. Please sign in again.",
+      });
+    }
+
+    const tokenPayload = await verifyAuthToken(bearerMatch[1].trim());
+
+    if (!tokenPayload) {
+      return res.status(401).json({
+        success: false,
+        message: "Your session has expired. Please sign in again.",
+      });
+    }
+
+    const sub = tokenPayload?.sub ? String(tokenPayload.sub) : "";
+    const tokenEmail = normalizeEmail(tokenPayload?.email);
+
+    let user = null;
+
+    if (sub) {
+      user = await userCollection.findOne({
+        _id: { $in: objectIdVariants(sub) },
+      });
+    }
+
+    if (!user && tokenEmail) {
+      user = await findUserByEmail(tokenEmail);
+    }
+
+    if (!user) {
+      return res.status(404).json({
+        success: false,
+        message: "User profile not found",
+      });
+    }
+
+    req.authUser = user;
+
+    next();
+  } catch (error) {
+    console.error("User verification error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "User verification failed",
+    });
+  }
+};
+
+// ======================================
 // Helper Functions
 // ======================================
 
@@ -6351,6 +6416,797 @@ app.get(
   ["/api/admin/transactions", "/admin/transactions"],
   verifyAdmin,
   getAdminTransactions,
+);
+
+// ======================================
+// PROFILE SETTINGS (own record only)
+// ======================================
+//
+// Every signed-in role may read and update only their own `user` record. The
+// account identity fields (`role`, `email`, `verificationStatus`, ...) can
+// never be changed here — only whitelisted profile fields are written.
+
+const PROFILE_PHONE_PATTERN = /^[+0-9][0-9\s\-()]{5,29}$/;
+const PROFILE_NAME_MIN = 2;
+const PROFILE_NAME_MAX = 80;
+const PROFILE_BIO_MAX = 500;
+const PROFILE_IMAGE_MAX = 2048;
+
+const normalizeProfileRole = (value) => {
+  const role = String(value || "").trim().toLowerCase();
+
+  return ["admin", "doctor", "patient"].includes(role) ? role : "patient";
+};
+
+const serializeProfile = (doc) => ({
+  id: String(doc._id),
+  name: doc.name || "",
+  email: doc.email || "",
+  role: normalizeProfileRole(doc.role),
+  image: doc.image || null,
+  phone: doc.phone || "",
+  bio: doc.bio || "",
+  department: doc.department || "",
+  specialtyTitle: doc.specialtyTitle || "",
+  clinic: doc.clinic || "",
+  city: doc.city || "",
+  consultationFee:
+    doc.consultationFee !== null && doc.consultationFee !== undefined
+      ? String(doc.consultationFee)
+      : "",
+  licenseNumber: doc.licenseNumber || "",
+  verificationStatus: doc.verificationStatus || null,
+  createdAt: toIsoString(doc.createdAt),
+  updatedAt: toIsoString(doc.updatedAt),
+});
+
+const getMyProfile = async (req, res) => {
+  res.status(200).json({
+    success: true,
+    message: "Profile retrieved successfully",
+    data: { profile: serializeProfile(req.authUser) },
+  });
+};
+
+const updateMyProfile = async (req, res) => {
+  try {
+    const current = req.authUser;
+    const currentRole = normalizeProfileRole(current.role);
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    const updates = {};
+
+    // Role and email are identity fields and are never editable from here.
+    if (
+      Object.hasOwn(body, "role") &&
+      normalizeProfileRole(body.role) !== currentRole
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Role cannot be changed from profile settings",
+      });
+    }
+
+    if (
+      Object.hasOwn(body, "email") &&
+      body.email !== null &&
+      body.email !== undefined &&
+      normalizeEmail(body.email) !== normalizeEmail(current.email)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Email cannot be changed from profile settings",
+      });
+    }
+
+    if (Object.hasOwn(body, "name")) {
+      if (typeof body.name !== "string") {
+        return res.status(400).json({
+          success: false,
+          message: "Full name must be text",
+        });
+      }
+
+      const name = body.name.trim().replace(/\s+/g, " ");
+
+      if (name.length < PROFILE_NAME_MIN || name.length > PROFILE_NAME_MAX) {
+        return res.status(400).json({
+          success: false,
+          message: `Full name must be between ${PROFILE_NAME_MIN} and ${PROFILE_NAME_MAX} characters`,
+        });
+      }
+
+      updates.name = name;
+    }
+
+    if (Object.hasOwn(body, "phone")) {
+      if (typeof body.phone !== "string") {
+        return res.status(400).json({
+          success: false,
+          message: "Phone number must be text",
+        });
+      }
+
+      const phone = body.phone.trim();
+
+      if (phone && !PROFILE_PHONE_PATTERN.test(phone)) {
+        return res.status(400).json({
+          success: false,
+          message: "Enter a valid phone number",
+        });
+      }
+
+      updates.phone = phone;
+    }
+
+    if (Object.hasOwn(body, "bio")) {
+      if (typeof body.bio !== "string") {
+        return res.status(400).json({
+          success: false,
+          message: "Bio must be text",
+        });
+      }
+
+      const bio = body.bio.trim();
+
+      if (bio.length > PROFILE_BIO_MAX) {
+        return res.status(400).json({
+          success: false,
+          message: `Bio must be at most ${PROFILE_BIO_MAX} characters`,
+        });
+      }
+
+      updates.bio = bio;
+    }
+
+    if (Object.hasOwn(body, "image")) {
+      const rawImage = body.image;
+
+      if (rawImage === null || rawImage === undefined || rawImage === "") {
+        updates.image = null;
+      } else {
+        if (typeof rawImage !== "string") {
+          return res.status(400).json({
+            success: false,
+            message: "Avatar image URL must be text",
+          });
+        }
+
+        const image = rawImage.trim();
+
+        if (!image) {
+          updates.image = null;
+        } else {
+          let parsedImage = null;
+
+          try {
+            parsedImage = new URL(image);
+          } catch {
+            parsedImage = null;
+          }
+
+          if (
+            !parsedImage ||
+            !["http:", "https:"].includes(parsedImage.protocol)
+          ) {
+            return res.status(400).json({
+              success: false,
+              message: "Enter a valid image URL starting with http:// or https://",
+            });
+          }
+
+          if (image.length > PROFILE_IMAGE_MAX) {
+            return res.status(400).json({
+              success: false,
+              message: "Avatar image URL is too long",
+            });
+          }
+
+          updates.image = image;
+        }
+      }
+    }
+
+    // Professional fields are only editable for doctor accounts.
+    if (currentRole === "doctor") {
+      const doctorTextFields = [
+        ["department", "Department", 80],
+        ["specialtyTitle", "Specialty title", 100],
+        ["clinic", "Clinic affiliation", 120],
+        ["city", "City", 80],
+        ["licenseNumber", "License number", 60],
+      ];
+
+      for (const [field, label, maxLength] of doctorTextFields) {
+        if (!Object.hasOwn(body, field)) continue;
+
+        if (typeof body[field] !== "string") {
+          return res.status(400).json({
+            success: false,
+            message: `${label} must be text`,
+          });
+        }
+
+        const value = body[field].trim();
+
+        if (value.length > maxLength) {
+          return res.status(400).json({
+            success: false,
+            message: `${label} must be at most ${maxLength} characters`,
+          });
+        }
+
+        updates[field] = value;
+      }
+
+      if (Object.hasOwn(body, "consultationFee")) {
+        const feeRaw = body.consultationFee;
+
+        if (feeRaw === null || feeRaw === undefined || feeRaw === "") {
+          updates.consultationFee = "";
+        } else {
+          const fee = Number(feeRaw);
+
+          if (
+            typeof feeRaw === "boolean" ||
+            !Number.isFinite(fee) ||
+            fee < 0 ||
+            fee > 1000000
+          ) {
+            return res.status(400).json({
+              success: false,
+              message: "Enter a valid consultation fee",
+            });
+          }
+
+          updates.consultationFee = String(fee);
+        }
+      }
+    }
+
+    if (Object.keys(updates).length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: "No profile changes were provided",
+      });
+    }
+
+    updates.updatedAt = new Date();
+
+    const updated = await userCollection.findOneAndUpdate(
+      { _id: current._id },
+      { $set: updates },
+      { returnDocument: "after" },
+    );
+
+    if (!updated) {
+      return res.status(404).json({
+        success: false,
+        message: "User profile not found",
+      });
+    }
+
+    res.status(200).json({
+      success: true,
+      message: "Profile updated successfully",
+      data: { profile: serializeProfile(updated) },
+    });
+  } catch (error) {
+    console.error("Update profile error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Failed to update profile",
+    });
+  }
+};
+
+app.get(
+  ["/api/profile", "/profile"],
+  verifyAuthenticatedUser,
+  getMyProfile,
+);
+
+app.patch(
+  ["/api/profile", "/profile"],
+  verifyAuthenticatedUser,
+  updateMyProfile,
+);
+
+// ======================================
+// DOCTOR DASHBOARD OVERVIEW (own data only)
+// ======================================
+//
+// Every figure is derived from the signed-in doctor's own appointments,
+// paid transactions and reviews. Other doctors' records are never read.
+
+const DOCTOR_DASHBOARD_UPCOMING_LIMIT = 6;
+const DOCTOR_DASHBOARD_REVIEW_LIMIT = 5;
+const DASHBOARD_WEEKDAYS = [
+  "Mon",
+  "Tue",
+  "Wed",
+  "Thu",
+  "Fri",
+  "Sat",
+  "Sun",
+];
+
+/** Adds calendar days to a `YYYY-MM-DD` string without timezone drift. */
+const addDaysToDateString = (dateString, days) => {
+  const [year, month, day] = String(dateString).split("-").map(Number);
+  const date = new Date(Date.UTC(year, month - 1, day + days));
+
+  return date.toISOString().slice(0, 10);
+};
+
+/** Monday = 0 ... Sunday = 6 for a `YYYY-MM-DD` string. */
+const getMondayIndex = (dateString) => {
+  const [year, month, day] = String(dateString).split("-").map(Number);
+  const weekday = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+
+  return (weekday + 6) % 7;
+};
+
+const getPercentChange = (current, previous) => {
+  if (!Number.isFinite(previous) || previous <= 0) return null;
+
+  return Math.round(((current - previous) / previous) * 1000) / 10;
+};
+
+const normalizeTransactionStatus = (transaction) =>
+  normalizePaymentStatus(
+    transaction?.paymentStatus ?? transaction?.status ?? transaction?.transactionStatus,
+  );
+
+const getTransactionDateValue = (transaction) =>
+  toDateOnlyString(
+    transaction?.paidAt ??
+      transaction?.paymentDate ??
+      transaction?.transactionDate ??
+      transaction?.createdAt ??
+      transaction?.updatedAt,
+  );
+
+const getTransactionAmountValue = (transaction, fallback = 0) =>
+  toNumber(transaction?.amount ?? transaction?.fee ?? transaction?.total ?? fallback, fallback);
+
+/**
+ * Maps patient ObjectId strings and emails to their current name/image so
+ * avatars on the dashboard stay in sync with profile settings.
+ */
+const buildPatientDirectory = async (patientIds = [], emails = []) => {
+  const variants = [
+    ...new Map(
+      patientIds
+        .filter(Boolean)
+        .flatMap((id) => objectIdVariants(id))
+        .map((variant) => [mapKey(variant), variant]),
+    ).values(),
+  ];
+  const normalizedEmails = [
+    ...new Set(emails.map((email) => normalizeEmail(email)).filter(Boolean)),
+  ];
+  const clauses = [];
+
+  if (variants.length) clauses.push({ _id: { $in: variants } });
+
+  for (const email of normalizedEmails) {
+    clauses.push({
+      email: { $regex: `^${escapeRegex(email)}$`, $options: "i" },
+    });
+  }
+
+  const directory = new Map();
+
+  if (!clauses.length) return directory;
+
+  const docs = await userCollection
+    .find({ $or: clauses })
+    .project({ name: 1, email: 1, image: 1 })
+    .toArray();
+
+  for (const doc of docs) {
+    const entry = {
+      name: doc.name || "",
+      email: doc.email || "",
+      image: doc.image || null,
+    };
+
+    directory.set(mapKey(doc._id), entry);
+    if (doc.email) directory.set(mapKey(normalizeEmail(doc.email)), entry);
+  }
+
+  return directory;
+};
+
+const findPatientEntry = (directory, patientId, patientEmail) => {
+  if (patientId) {
+    const byId = directory.get(mapKey(patientId));
+    if (byId) return byId;
+  }
+
+  const email = normalizeEmail(patientEmail);
+  return email ? directory.get(mapKey(email)) || null : null;
+};
+
+const getDoctorDashboard = async (req, res) => {
+  try {
+    const doctorId = req.doctor.doctorId;
+    const doctorVariants = objectIdVariants(doctorId);
+    const now = getDhakaNow();
+    const today = now.date;
+
+    const [doctorDoc, appointmentDocs, reviewDocs] = await Promise.all([
+      userCollection.findOne({ _id: { $in: doctorVariants } }),
+      appointmentsCollection
+        .find({ doctorId: { $in: doctorVariants } })
+        .sort({ date: 1, startTime: 1 })
+        .toArray(),
+      reviewsCollection
+        .find({ doctorId: { $in: doctorVariants } })
+        .sort({ createdAt: -1, date: -1, reviewedAt: -1 })
+        .toArray(),
+    ]);
+
+    const appointmentIdVariants = [
+      ...new Map(
+        appointmentDocs
+          .flatMap((doc) => objectIdVariants(doc._id))
+          .map((variant) => [mapKey(variant), variant]),
+      ).values(),
+    ];
+
+    const transactionClauses = [{ doctorId: { $in: doctorVariants } }];
+
+    if (appointmentIdVariants.length) {
+      transactionClauses.push({
+        appointmentId: { $in: appointmentIdVariants },
+      });
+    }
+
+    const transactionDocs = await transactionsCollection
+      .find({ $or: transactionClauses })
+      .toArray();
+
+    const patientDirectory = await buildPatientDirectory(
+      [
+        ...appointmentDocs.map((doc) => doc.patientId),
+        ...reviewDocs.map((doc) => doc.patientId),
+      ]
+        .filter((id) => id !== null && id !== undefined && id !== "")
+        .map(String),
+      [
+        ...appointmentDocs.map((doc) => doc.patientEmail || doc.email),
+        ...reviewDocs.map(
+          (doc) => doc.patientEmail || doc.reviewerEmail || doc.email,
+        ),
+      ]
+        .filter(Boolean)
+        .map(String),
+    );
+
+    const paidAppointmentKeys = new Set();
+    const refundedAppointmentKeys = new Set();
+
+    for (const transaction of transactionDocs) {
+      const key = mapKey(transaction.appointmentId);
+      if (!key) continue;
+
+      const status = normalizeTransactionStatus(transaction);
+
+      if (status === "success") paidAppointmentKeys.add(key);
+      if (status === "refunded") refundedAppointmentKeys.add(key);
+    }
+
+    const serializedAppointments = await enrichAppointments(appointmentDocs);
+    const appointments = serializedAppointments.map((appointment, index) => {
+      const source = appointmentDocs[index] || {};
+      const patient = findPatientEntry(
+        patientDirectory,
+        appointment.patientId,
+        source.patientEmail || source.email,
+      );
+      const transactionKey = mapKey(appointment.id);
+      let paymentStatus = "unpaid";
+
+      if (
+        appointment.paymentStatus === "refunded" ||
+        refundedAppointmentKeys.has(transactionKey)
+      ) {
+        paymentStatus = "refunded";
+      } else if (
+        appointment.paymentStatus === "success" ||
+        paidAppointmentKeys.has(transactionKey)
+      ) {
+        paymentStatus = "paid";
+      }
+
+      return {
+        id: appointment.id,
+        patientId: appointment.patientId,
+        patientName:
+          appointment.patientName || patient?.name || "Patient",
+        patientEmail:
+          source.patientEmail || source.email || patient?.email || "",
+        patientImage:
+          source.patientImage || patient?.image || null,
+        date: appointment.date,
+        startTime: appointment.startTime,
+        endTime: appointment.endTime,
+        mode: appointment.mode,
+        fee: appointment.fee,
+        currency: appointment.currency,
+        status: appointment.status,
+        paymentStatus,
+        reason: String(
+          source.primarySymptoms ??
+            source.symptoms ??
+            source.reason ??
+            "",
+        ).trim(),
+        createdAt: appointment.createdAt,
+      };
+    });
+
+    // ---- Today's appointments & schedule ----
+    const todaysActive = appointments
+      .filter(
+        (appointment) =>
+          appointment.date === today && appointment.status !== "cancelled",
+      )
+      .sort((a, b) => String(a.startTime).localeCompare(String(b.startTime)));
+    const completedToday = todaysActive.filter(
+      (appointment) => appointment.status === "completed",
+    ).length;
+    const remainingToday = todaysActive.filter(
+      (appointment) =>
+        appointment.status === "pending" ||
+        appointment.status === "confirmed",
+    );
+    const nextAppointment =
+      remainingToday.find(
+        (appointment) => appointment.startTime >= now.time,
+      ) ||
+      remainingToday[0] ||
+      null;
+
+    // ---- Unique patients + month-over-month growth ----
+    const firstVisitByPatient = new Map();
+
+    for (const appointment of appointments) {
+      const key = mapKey(
+        appointment.patientId ||
+          appointment.patientEmail ||
+          appointment.patientName,
+      );
+      if (!key) continue;
+
+      const date = appointment.date || "";
+      const existing = firstVisitByPatient.get(key);
+
+      if (!existing) {
+        firstVisitByPatient.set(key, date);
+      } else if (date && (!existing || date < existing)) {
+        firstVisitByPatient.set(key, date);
+      }
+    }
+
+    const currentMonth = today.slice(0, 7);
+    const lastMonth = addDaysToDateString(`${currentMonth}-01`, -1).slice(0, 7);
+    let newPatientsThisMonth = 0;
+    let newPatientsLastMonth = 0;
+
+    for (const firstDate of firstVisitByPatient.values()) {
+      const month = firstDate ? firstDate.slice(0, 7) : "";
+
+      if (month === currentMonth) newPatientsThisMonth += 1;
+      else if (month === lastMonth) newPatientsLastMonth += 1;
+    }
+
+    const patientGrowthPercent = getPercentChange(
+      newPatientsThisMonth,
+      newPatientsLastMonth,
+    );
+
+    // ---- Weekly earnings (successfully paid transactions only) ----
+    const weekStart = addDaysToDateString(
+      today,
+      -getMondayIndex(today),
+    );
+    const weekEnd = addDaysToDateString(weekStart, 6);
+    const previousWeekStart = addDaysToDateString(weekStart, -7);
+    const previousWeekEnd = addDaysToDateString(weekStart, -1);
+
+    const dailyEarnings = new Array(7).fill(0);
+    const weeklyCurrencies = new Set();
+    let weeklyTotal = 0;
+    let previousWeekTotal = 0;
+
+    for (const transaction of transactionDocs) {
+      if (normalizeTransactionStatus(transaction) !== "success") continue;
+
+      const date = getTransactionDateValue(transaction);
+      if (!date) continue;
+
+      const amount = getTransactionAmountValue(transaction, 0);
+
+      if (date >= weekStart && date <= weekEnd) {
+        dailyEarnings[getMondayIndex(date)] += amount;
+        weeklyTotal += amount;
+
+        if (transaction.currency) {
+          weeklyCurrencies.add(String(transaction.currency).trim().toUpperCase());
+        }
+      } else if (date >= previousWeekStart && date <= previousWeekEnd) {
+        previousWeekTotal += amount;
+      }
+    }
+
+    const weeklyCurrency =
+      weeklyCurrencies.size === 1 ? [...weeklyCurrencies][0] : "BDT";
+    const weeklyPercentChange = getPercentChange(
+      weeklyTotal,
+      previousWeekTotal,
+    );
+    const weeklyEarnings = {
+      weekStart,
+      weekEnd,
+      previousWeekStart,
+      previousWeekEnd,
+      currency: weeklyCurrency,
+      total: weeklyTotal,
+      previousWeekTotal,
+      percentChange: weeklyPercentChange,
+      days: DASHBOARD_WEEKDAYS.map((day, index) => ({
+        date: addDaysToDateString(weekStart, index),
+        day,
+        earnings: dailyEarnings[index],
+      })),
+    };
+
+    // ---- Ratings & recent reviews ----
+    const reviewSummary = summarizeReviews(reviewDocs);
+    const recentReviews = reviewDocs
+      .map((doc) => {
+        const rating = getReviewRating(doc);
+        if (rating === null) return null;
+
+        const patientId =
+          doc.patientId !== null && doc.patientId !== undefined
+            ? String(doc.patientId)
+            : "";
+        const patientEmail =
+          doc.patientEmail || doc.reviewerEmail || doc.email || "";
+        const patient = findPatientEntry(
+          patientDirectory,
+          patientId,
+          patientEmail,
+        );
+        const patientName =
+          String(
+            doc.patientName ||
+              doc.reviewerName ||
+              doc.authorName ||
+              doc.userName ||
+              doc.name ||
+              patient?.name ||
+              "Patient",
+          ).trim() || "Patient";
+        const createdAt = toIsoString(
+          doc.createdAt ?? doc.reviewedAt ?? doc.date ?? doc.updatedAt,
+        );
+
+        return {
+          id: String(doc._id),
+          patientName,
+          patientImage:
+            doc.patientImage ||
+            doc.reviewerImage ||
+            doc.userImage ||
+            patient?.image ||
+            null,
+          rating,
+          comment: getReviewComment(doc),
+          createdAt,
+        };
+      })
+      .filter(Boolean)
+      .sort((a, b) =>
+        String(b.createdAt || "").localeCompare(String(a.createdAt || "")),
+      )
+      .slice(0, DOCTOR_DASHBOARD_REVIEW_LIMIT);
+
+    // ---- Upcoming appointments (pending + confirmed, today onward) ----
+    const upcomingAppointments = appointments
+      .filter(
+        (appointment) =>
+          (appointment.status === "pending" ||
+            appointment.status === "confirmed") &&
+          appointment.date >= today,
+      )
+      .sort((a, b) =>
+        `${a.date || "9999-99-99"}T${a.startTime || "00:00"}`.localeCompare(
+          `${b.date || "9999-99-99"}T${b.startTime || "00:00"}`,
+        ),
+      );
+
+    const doctor = {
+      id: String(req.doctor.doctorId),
+      name: doctorDoc?.name || req.doctor.doctorName || "Doctor",
+      email: doctorDoc?.email || req.doctor.email || "",
+      image: doctorDoc?.image || null,
+      department: doctorDoc?.department || "",
+      specialtyTitle: doctorDoc?.specialtyTitle || "",
+      clinic: doctorDoc?.clinic || req.doctor.clinicId || "",
+      city: doctorDoc?.city || "",
+    };
+
+    res.status(200).json({
+      success: true,
+      message: "Doctor dashboard retrieved successfully",
+      data: {
+        doctor,
+        today,
+        nowTime: now.time,
+        stats: {
+          todayAppointments: {
+            total: todaysActive.length,
+            completed: completedToday,
+            remaining: remainingToday.length,
+            nextTime: nextAppointment?.startTime || null,
+          },
+          totalPatients: {
+            total: firstVisitByPatient.size,
+            newThisMonth: newPatientsThisMonth,
+            newLastMonth: newPatientsLastMonth,
+            growthPercent: patientGrowthPercent,
+          },
+          weeklyEarnings: {
+            total: weeklyTotal,
+            previousWeekTotal,
+            percentChange: weeklyPercentChange,
+            currency: weeklyCurrency,
+            weekStart,
+            weekEnd,
+          },
+          averageRating: {
+            rating: reviewSummary.rating,
+            reviewCount: reviewSummary.reviewCount,
+          },
+        },
+        todaySchedule: todaysActive.map((appointment) => ({
+          id: appointment.id,
+          time: appointment.startTime,
+          startTime: appointment.startTime,
+          endTime: appointment.endTime,
+          patientName: appointment.patientName,
+          patientImage: appointment.patientImage,
+          reason: appointment.reason || "Consultation",
+          mode: appointment.mode,
+          status: appointment.status,
+          paymentStatus: appointment.paymentStatus,
+        })),
+        weeklyEarnings,
+        upcomingAppointments:
+          upcomingAppointments.slice(0, DOCTOR_DASHBOARD_UPCOMING_LIMIT),
+        upcomingTotal: upcomingAppointments.length,
+        recentReviews,
+      },
+    });
+  } catch (error) {
+    console.error("Get doctor dashboard error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Failed to retrieve doctor dashboard",
+    });
+  }
+};
+
+app.get(
+  ["/api/doctor/dashboard", "/doctor/dashboard"],
+  verifyDoctor,
+  getDoctorDashboard,
 );
 
 // ======================================
