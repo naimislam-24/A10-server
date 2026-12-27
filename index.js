@@ -5836,22 +5836,23 @@ const isDoctorApprovedForBooking = (doc) =>
 // GET /api/doctors/public
 // ======================================
 //
-// Read-only listing used by the public website. It only returns active
-// accounts with safe profile fields, and includes the verification fields so
-// listings always reflect the latest admin decision (badge on/off, approval
-// state, suspension).
+// Read-only listing used by the public website. Only active accounts whose
+// verification is approved are ever returned; pending, rejected and suspended
+// accounts are excluded. `search` matches doctor name, department, specialty
+// title, clinic and city case-insensitively, and `city` narrows the listing to
+// a location. The `verifiedOnly` query flag is still accepted for backwards
+// compatibility, but verification is always enforced.
 
 app.get(["/api/doctors/public", "/doctors/public"], async (req, res) => {
   try {
     const search = String(req.query.search || "").trim();
+    const city = String(req.query.city || "").trim();
     const department = String(req.query.department || "").trim();
-    const verifiedOnly = ["true", "1", "yes"].includes(
-      String(req.query.verifiedOnly || "")
-        .trim()
-        .toLowerCase(),
-    );
     const conditions = [
       { role: { $regex: /^\s*doctor\s*$/i } },
+      {
+        verificationStatus: { $regex: /^\s*(approved|verified|active)\s*$/i },
+      },
       {
         $expr: {
           $ne: [
@@ -5871,7 +5872,16 @@ app.get(["/api/doctors/public", "/doctors/public"], async (req, res) => {
           { department: pattern },
           { specialtyTitle: pattern },
           { clinic: pattern },
+          { city: pattern },
         ],
+      });
+    }
+
+    if (city) {
+      const cityPattern = { $regex: escapeRegex(city), $options: "i" };
+
+      conditions.push({
+        $or: [{ city: cityPattern }, { clinic: cityPattern }],
       });
     }
 
@@ -5880,12 +5890,6 @@ app.get(["/api/doctors/public", "/doctors/public"], async (req, res) => {
         department: {
           $regex: new RegExp(`^\\s*${escapeRegex(department)}\\s*$`, "i"),
         },
-      });
-    }
-
-    if (verifiedOnly) {
-      conditions.push({
-        verificationStatus: { $regex: /^\s*(approved|verified)\s*$/i },
       });
     }
 
@@ -6135,13 +6139,14 @@ app.get(
 // GET /api/featured-doctors
 // ======================================
 //
-// Homepage "Featured Medical Specialists" section: the highest-rated approved
-// doctors that already have at least one patient rating (capped at six).
-// Ratings and review counts come from the real `reviews` collection through
-// the same helpers the public doctor directory uses, so the list always
-// follows the latest reviews and the latest admin verification decisions.
-// Ordering: average rating descending, then total review count descending.
-// Doctors without a single valid patient rating are never returned.
+// Homepage "Featured Medical Specialists" section: approved, verified doctors
+// (capped at six). Ratings and review counts come from the real `reviews`
+// collection through the same helpers the public doctor directory uses, so
+// the list always follows the latest reviews and the latest admin
+// verification decisions. Ordering: doctors with a valid patient rating come
+// first (average rating descending, then total review count descending),
+// followed by unrated doctors alphabetically. `rating` stays `null` for
+// doctors without a valid patient rating so the UI never shows invented data.
 
 const FEATURED_DOCTOR_LIMIT = 6;
 
@@ -6204,15 +6209,29 @@ app.get(
       const featured = doctors
         .map((doc) => ({
           doc,
-          stats: reviewStatsMap.get(mapKey(doc._id)) ?? null,
+          // `rating` stays null when a doctor has no valid patient rating.
+          stats: reviewStatsMap.get(mapKey(doc._id)) ?? {
+            rating: null,
+            reviewCount: 0,
+          },
         }))
-        // `rating` stays null when a doctor has no valid patient rating.
-        .filter(({ stats }) => stats && stats.rating !== null)
-        .sort(
-          (a, b) =>
-            b.stats.rating - a.stats.rating ||
-            b.stats.reviewCount - a.stats.reviewCount,
-        )
+        .sort((a, b) => {
+          const aRated = a.stats.rating !== null;
+          const bRated = b.stats.rating !== null;
+
+          if (aRated && bRated) {
+            return (
+              b.stats.rating - a.stats.rating ||
+              b.stats.reviewCount - a.stats.reviewCount
+            );
+          }
+
+          if (aRated !== bRated) return aRated ? -1 : 1;
+
+          return String(a.doc.name || "").localeCompare(
+            String(b.doc.name || ""),
+          );
+        })
         .slice(0, FEATURED_DOCTOR_LIMIT)
         .map(({ doc, stats }) => serializeFeaturedDoctor(doc, stats));
 
@@ -6233,6 +6252,153 @@ app.get(
     }
   },
 );
+
+// ======================================
+// PUBLIC PLATFORM STATS
+// GET /api/public/stats
+// ======================================
+//
+// Real aggregate numbers shown by the homepage banner's "Trust Metrics" tab.
+// Everything is computed from the live `user`, `appointments` and `reviews`
+// collections. Values that cannot be computed yet (for example patient
+// satisfaction before the first review) are returned as `null` so the UI can
+// show a fallback instead of an invented number.
+
+app.get(["/api/public/stats", "/public/stats"], async (req, res) => {
+  try {
+    const verifiedDoctorMatch = {
+      role: { $regex: /^\s*doctor\s*$/i },
+      verificationStatus: { $regex: /^\s*(approved|verified|active)\s*$/i },
+      $expr: {
+        $ne: [
+          { $toLower: { $ifNull: ["$accountStatus", "active"] } },
+          "suspended",
+        ],
+      },
+    };
+
+    const [
+      doctorDepartmentRows,
+      reviewDocs,
+      appointmentStatusRows,
+      doubleBookedRows,
+    ] = await Promise.all([
+      userCollection
+        .aggregate([
+          { $match: verifiedDoctorMatch },
+          {
+            $project: {
+              department: {
+                $trim: { input: { $ifNull: ["$department", ""] } },
+              },
+            },
+          },
+          {
+            $group: {
+              _id: { $toLower: "$department" },
+              count: { $sum: 1 },
+            },
+          },
+        ])
+        .toArray(),
+      reviewsCollection
+        .find({})
+        .project({ rating: 1, stars: 1, score: 1 })
+        .toArray(),
+      appointmentsCollection
+        .aggregate([
+          {
+            $group: {
+              _id: {
+                $toLower: { $trim: { input: { $ifNull: ["$status", ""] } } },
+              },
+              count: { $sum: 1 },
+            },
+          },
+        ])
+        .toArray(),
+      appointmentsCollection
+        .aggregate([
+          { $match: { bookingActive: true } },
+          { $group: { _id: "$slotId", count: { $sum: 1 } } },
+          { $match: { count: { $gt: 1 } } },
+          { $count: "slots" },
+        ])
+        .toArray(),
+    ]);
+
+    const verifiedDoctors = doctorDepartmentRows.reduce(
+      (total, row) => total + row.count,
+      0,
+    );
+    const departments = doctorDepartmentRows.filter(
+      (row) => String(row._id || "").trim() !== "",
+    ).length;
+
+    // Reuse the same rating parser as the doctor cards so the banner matches
+    // the ratings shown on doctor listings.
+    let ratingSum = 0;
+    let ratedReviews = 0;
+
+    for (const doc of reviewDocs) {
+      const rating = getReviewRating(doc);
+
+      if (rating === null) continue;
+
+      ratingSum += rating;
+      ratedReviews += 1;
+    }
+
+    const averageRating = ratedReviews
+      ? Math.round((ratingSum / ratedReviews) * 10) / 10
+      : null;
+    const satisfactionRate =
+      averageRating !== null
+        ? Math.round((averageRating / 5) * 1000) / 10
+        : null;
+
+    const totalAppointments = appointmentStatusRows.reduce(
+      (total, row) => total + row.count,
+      0,
+    );
+    const completedConsultations = appointmentStatusRows
+      .filter((row) => ["completed", "complete"].includes(String(row._id || "")))
+      .reduce((total, row) => total + row.count, 0);
+    const activeBookings = await appointmentsCollection.countDocuments({
+      bookingActive: true,
+    });
+    const doubleBookedSlots = doubleBookedRows[0]?.slots ?? 0;
+    const doubleBookedRate = activeBookings
+      ? Math.round((doubleBookedSlots / activeBookings) * 1000) / 10
+      : 0;
+
+    res.status(200).json({
+      success: true,
+      message: "Public platform stats retrieved successfully",
+      data: {
+        stats: {
+          verifiedDoctors,
+          departments,
+          totalAppointments,
+          completedConsultations,
+          averageRating,
+          reviewCount: reviewDocs.length,
+          satisfactionRate,
+          activeBookings,
+          doubleBookedSlots,
+          doubleBookedRate,
+        },
+      },
+    });
+  } catch (error) {
+    console.error("Get public platform stats error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Failed to retrieve public platform stats",
+    });
+  }
+});
 
 // ======================================
 // PUBLIC DEPARTMENTS DIRECTORY
