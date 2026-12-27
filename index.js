@@ -6,6 +6,8 @@ import PDFDocument from "pdfkit";
 import Stripe from "stripe";
 import "dotenv/config";
 
+import { createChatRouter } from "./chat/chat.routes.js";
+
 const PORT = process.env.PORT || 5000;
 
 // Stripe powers the Checkout payment flow. The webhook only needs
@@ -7373,6 +7375,25 @@ app.get(
   ["/api/doctor/dashboard", "/doctor/dashboard"],
   verifyDoctor,
   getDoctorDashboard,
+);
+
+// ======================================
+// AI HEALTH ASSISTANT (Gemini chat)
+// POST /api/chat
+// ======================================
+//
+// Authenticated for every CareSync role. Gemini is called only on the server
+// (chat/gemini.service.js reads GEMINI_API_KEY / GEMINI_MODEL from .env) and
+// recommended doctors are read from the same approved `user` records the
+// public directory uses.
+
+app.use(
+  "/api/chat",
+  createChatRouter({
+    userCollection,
+    reviewsCollection,
+    verifyAuthenticatedUser,
+  }),
 );
 
 // ======================================
