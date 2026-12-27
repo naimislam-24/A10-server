@@ -3,9 +3,23 @@ import express from "express";
 import { MongoClient, ObjectId } from "mongodb";
 import cors from "cors";
 import PDFDocument from "pdfkit";
+import Stripe from "stripe";
 import "dotenv/config";
 
 const PORT = process.env.PORT || 5000;
+
+// Stripe powers the Checkout payment flow. The webhook only needs
+// `STRIPE_WEBHOOK_SECRET` for signature verification; `STRIPE_SECRET_KEY` is
+// optional here and lets Express re-verify a Checkout Session directly
+// (e.g. from POST /api/payments/verify) instead of only via webhooks.
+const stripeWebhookSecret = String(process.env.STRIPE_WEBHOOK_SECRET || "").trim();
+const stripeClient = process.env.STRIPE_SECRET_KEY
+  ? new Stripe(process.env.STRIPE_SECRET_KEY)
+  : null;
+// `constructEvent()` is pure cryptography and never calls the Stripe API, so
+// a placeholder key keeps webhook verification working when only the webhook
+// secret is configured on this server.
+const stripeVerifier = stripeClient ?? new Stripe("sk_placeholder_webhook_only");
 
 const app = express();
 
@@ -19,6 +33,11 @@ app.use(
     credentials: true,
   }),
 );
+
+// Stripe verifies its webhook signature over the exact raw request body, so
+// this path is parsed as a Buffer before the global JSON parser runs
+// (body-parser skips any request it has already read).
+app.use("/api/payments/webhook", express.raw({ type: "application/json" }));
 
 app.use(express.json());
 
@@ -81,6 +100,7 @@ const ensureAdminIndexes = async () => {
       appointmentsCollection.createIndex({ date: 1 }),
       transactionsCollection.createIndex({ paymentStatus: 1, createdAt: -1 }),
       transactionsCollection.createIndex({ transactionId: 1 }),
+      transactionsCollection.createIndex({ stripeSessionId: 1 }),
     ]);
   } catch (error) {
     console.warn(
@@ -2515,26 +2535,1234 @@ app.get(
 );
 
 // ======================================
-// PAYMENT VERIFICATION PLACEHOLDER
-// POST /api/payments/verify
+// STRIPE CHECKOUT PAYMENTS
 // ======================================
 //
-// No payment gateway is connected yet. This endpoint intentionally refuses to
-// change any booking/payment status; a future integration must verify the
-// gateway's server-side signature/webhook before marking a booking Paid and
-// creating a transaction. The frontend never marks a booking as paid.
+// Payment flow (all state lives in the existing collections — no new ones):
+//   `transactions`         — one payment record per appointment; paymentStatus
+//                            moves pending -> paid | failed | expired | cancelled,
+//                            and `processedEventIds` stores handled Stripe event
+//                            ids so webhook replays are no-ops.
+//   `appointments`         — the booking stays Pending/Unpaid until a *verified*
+//                            payment (webhook signature or a direct Stripe API
+//                            re-read) confirms it as Confirmed/Paid.
+//   `consultationSlots`    — the slot stays "Booked" while payment is in
+//                            progress and is released on cancel/expiry/failure.
+//
+// Endpoints:
+//   POST /api/payments/checkout   validate a booking and price it from MongoDB
+//   POST /api/payments/session    store the Stripe Checkout Session id
+//   POST /api/payments/verify     owner-scoped payment + appointment status
+//   POST /api/payments/release    release an unpaid, pending reservation
+//   POST /api/payments/webhook    signature-verified settlement (raw body)
+//
+// Security: the client never supplies a price — `amount` always comes from the
+// slot/doctor document in MongoDB — and only verified Stripe data (webhook
+// signature or a server-side sessions.retrieve) can ever mark a payment paid.
+
+const PAID_TRANSACTION_STATUSES = ["paid", "success"];
+
+const isPaidTransaction = (transaction) =>
+  PAID_TRANSACTION_STATUSES.includes(
+    String(transaction?.paymentStatus ?? "").trim().toLowerCase(),
+  );
+
+/** Newest payment record for an appointment (ObjectId or string id). */
+const findLatestTransactionForAppointment = async (appointmentIdValue) => {
+  if (!appointmentIdValue) return null;
+
+  return transactionsCollection.findOne(
+    { appointmentId: { $in: objectIdVariants(appointmentIdValue) } },
+    { sort: { createdAt: -1 } },
+  );
+};
+
+/**
+ * Finds the payment record for a Stripe Checkout Session: first by the stored
+ * session id, then by the metadata written when the session was created.
+ */
+const findTransactionForCheckoutSession = async (session) => {
+  const sessionId = String(session?.id || "");
+
+  if (sessionId) {
+    const bySession = await transactionsCollection.findOne({
+      stripeSessionId: sessionId,
+    });
+
+    if (bySession) return bySession;
+  }
+
+  const metadata = session?.metadata || {};
+  const transactionId = String(metadata.transactionId || "");
+
+  if (isObjectIdString(transactionId)) {
+    const byTransactionId = await transactionsCollection.findOne({
+      _id: { $in: objectIdVariants(transactionId) },
+    });
+
+    if (byTransactionId) return byTransactionId;
+  }
+
+  if (metadata.appointmentId) {
+    return findLatestTransactionForAppointment(metadata.appointmentId);
+  }
+
+  return null;
+};
+
+/**
+ * Frees the slot hold of an unpaid booking *without cancelling it*: the
+ * appointment stays Pending/Unpaid so the patient can retry payment (the
+ * checkout endpoint atomically re-claims the slot) or cancel it normally from
+ * My Appointments, while the freed slot becomes bookable by other patients.
+ * Paid or non-pending bookings are never touched — the status filter keeps
+ * this atomic and idempotent.
+ */
+const releasePendingReservation = async (appointmentIdValue) => {
+  const appointment = await appointmentsCollection.findOne({
+    _id: { $in: objectIdVariants(appointmentIdValue) },
+  });
+
+  if (!appointment) return { released: false, reason: "not_found" };
+
+  if (
+    normalizeAppointmentStatus(appointment.status ?? appointment.bookingStatus) !==
+    "pending"
+  ) {
+    return { released: false, reason: "not_pending" };
+  }
+
+  const paidTransaction = await transactionsCollection.findOne({
+    appointmentId: { $in: objectIdVariants(appointment._id) },
+    paymentStatus: { $in: PAID_TRANSACTION_STATUSES },
+  });
+
+  if (paidTransaction) return { released: false, reason: "paid" };
+
+  const now = new Date();
+
+  // `bookingActive: false` lifts the partial unique index
+  // (`unique_active_booking_per_slot`) so another patient can claim the slot.
+  const released = await appointmentsCollection.findOneAndUpdate(
+    {
+      _id: { $in: objectIdVariants(appointment._id) },
+      status: { $regex: /^\s*pending\s*$/i },
+    },
+    {
+      $set: {
+        bookingActive: false,
+        reservationReleasedAt: now,
+        updatedAt: now,
+      },
+    },
+    { returnDocument: "after" },
+  );
+
+  if (!released) return { released: false, reason: "not_pending" };
+
+  const slotReleased = await releaseReservedSlot(
+    getAppointmentSlotId(appointment),
+    appointment._id,
+  );
+
+  return { released: true, slotReleased, appointment: released };
+};
+
+/**
+ * Confirms a payment from a Stripe Checkout Session object. Only *verified*
+ * session data reaches this function (webhook signature or a direct Stripe
+ * API re-read), and every write is guarded by status filters so replaying the
+ * same event twice changes nothing.
+ */
+const settleCheckoutSession = async (session, eventId = null) => {
+  const sessionPaymentStatus = String(session?.payment_status || "");
+
+  if (!["paid", "no_payment_required"].includes(sessionPaymentStatus)) {
+    return { settled: false, reason: "not_paid" };
+  }
+
+  const transaction = await findTransactionForCheckoutSession(session);
+
+  if (!transaction) {
+    console.error(
+      "Stripe payment: no CareSync transaction matches session",
+      session?.id,
+    );
+    return { settled: false, reason: "no_transaction" };
+  }
+
+  if (
+    eventId &&
+    Array.isArray(transaction.processedEventIds) &&
+    transaction.processedEventIds.includes(eventId)
+  ) {
+    return { settled: false, reason: "duplicate_event" };
+  }
+
+  const metadata = session.metadata || {};
+
+  // Cross-check the verified Stripe amount against what we asked for. A
+  // mismatch means this session does not belong to this record: refuse to
+  // confirm and leave the record pending for manual review.
+  const expectedMinor = Math.round(toNumber(transaction.amount, -1) * 100);
+  const expectedCurrency = String(transaction.currency || "BDT").toUpperCase();
+  const sessionCurrency = String(session.currency || "").toUpperCase();
+
+  if (
+    (sessionCurrency && sessionCurrency !== expectedCurrency) ||
+    (Number.isInteger(session.amount_total) &&
+      expectedMinor >= 0 &&
+      session.amount_total !== expectedMinor) ||
+    (metadata.patientId &&
+      !isOwnedByPatient(transaction.patientId, metadata.patientId))
+  ) {
+    console.error("Stripe payment: refusing to settle mismatched session", {
+      sessionId: session.id,
+      expectedMinor,
+      sessionAmount: session.amount_total,
+      expectedCurrency,
+      sessionCurrency,
+    });
+    return { settled: false, reason: "mismatch" };
+  }
+
+  const now = new Date();
+  const paymentIntentId =
+    typeof session.payment_intent === "string"
+      ? session.payment_intent
+      : session.payment_intent?.id || null;
+  const appointmentIdValue =
+    transaction.appointmentId ?? metadata.appointmentId ?? null;
+  const slotIdValue = transaction.slotId ?? metadata.slotId ?? null;
+
+  // 1) Make sure this booking still holds its slot before flipping the
+  //    unique active-booking flag: a released slot is re-claimed only when it
+  //    is free — one already taken by another patient is never stolen.
+  let slotHeldByBooking = false;
+
+  if (slotIdValue && appointmentIdValue) {
+    const slotVariants = objectIdVariants(slotIdValue);
+    const slot = await slotsCollection.findOne({ _id: { $in: slotVariants } });
+
+    if (slot) {
+      const linkedAppointmentId = slot.appointmentId ?? null;
+      const isOurs =
+        linkedAppointmentId !== null &&
+        linkedAppointmentId !== undefined &&
+        mapKey(linkedAppointmentId) === mapKey(appointmentIdValue);
+      const slotStatus = normalizeSlotStatus(slot.status);
+
+      if (slotStatus === "booked" && isOurs) {
+        slotHeldByBooking = true;
+      } else if (
+        slotStatus === "available" &&
+        (linkedAppointmentId === null ||
+          linkedAppointmentId === undefined ||
+          isOurs)
+      ) {
+        const reclaimed = await slotsCollection.updateOne(
+          {
+            _id: { $in: slotVariants },
+            status: { $regex: /^\s*available\s*$/i },
+          },
+          {
+            $set: {
+              status: "Booked",
+              bookedBy: transaction.patientId,
+              bookedAt: now,
+              appointmentId:
+                toObjectId(appointmentIdValue) ?? appointmentIdValue,
+              updatedAt: now,
+            },
+          },
+        );
+
+        slotHeldByBooking = reclaimed.modifiedCount > 0;
+      } else {
+        console.error(
+          "Stripe payment: slot is held by another booking — confirming payment without re-linking the slot for manual review:",
+          String(slot._id),
+        );
+      }
+    }
+  }
+
+  // 2) Mark the payment record paid (atomic: only from a non-paid state).
+  const updatedTransaction = await transactionsCollection.findOneAndUpdate(
+    {
+      _id: transaction._id,
+      paymentStatus: { $nin: PAID_TRANSACTION_STATUSES },
+    },
+    {
+      $set: {
+        paymentStatus: "paid",
+        paidAt: now,
+        updatedAt: now,
+        stripeSessionId: String(session.id),
+        stripePaymentIntentId: paymentIntentId,
+        paymentMethod: "stripe_checkout",
+      },
+    },
+    { returnDocument: "after" },
+  );
+
+  // 3) Confirm the booking only while it is still Pending — a cancelled or
+  //    already-confirmed appointment is never overwritten.
+  let confirmed = null;
+
+  if (appointmentIdValue) {
+    try {
+      confirmed = await appointmentsCollection.findOneAndUpdate(
+        {
+          _id: { $in: objectIdVariants(appointmentIdValue) },
+          status: { $regex: /^\s*pending\s*$/i },
+        },
+        {
+          $set: {
+            status: "Confirmed",
+            bookingStatus: "Confirmed",
+            bookingActive: slotHeldByBooking,
+            paymentStatus: "Paid",
+            paymentMethod: "stripe_checkout",
+            stripeSessionId: String(session.id),
+            stripePaymentIntentId: paymentIntentId,
+            confirmedAt: now,
+            updatedAt: now,
+          },
+        },
+        { returnDocument: "after" },
+      );
+    } catch (error) {
+      if (error?.code === 11000) {
+        // Another active booking already holds this slot: confirm the payment
+        // but leave the active flag off so the index stays consistent.
+        confirmed = await appointmentsCollection.findOneAndUpdate(
+          {
+            _id: { $in: objectIdVariants(appointmentIdValue) },
+            status: { $regex: /^\s*pending\s*$/i },
+          },
+          {
+            $set: {
+              status: "Confirmed",
+              bookingStatus: "Confirmed",
+              bookingActive: false,
+              paymentStatus: "Paid",
+              paymentMethod: "stripe_checkout",
+              stripeSessionId: String(session.id),
+              stripePaymentIntentId: paymentIntentId,
+              confirmedAt: now,
+              updatedAt: now,
+            },
+          },
+          { returnDocument: "after" },
+        );
+      } else {
+        throw error;
+      }
+    }
+  } else {
+    console.error(
+      "Stripe payment: settled transaction without an appointment id:",
+      String(transaction._id),
+    );
+  }
+
+  // 4) Record the handled event id so Stripe replays are recognised instantly.
+  if (eventId) {
+    await transactionsCollection.updateOne(
+      { _id: transaction._id },
+      { $addToSet: { processedEventIds: eventId } },
+    );
+  }
+
+  return {
+    settled: Boolean(updatedTransaction || confirmed),
+    appointmentConfirmed: Boolean(confirmed),
+    slotHeld: slotHeldByBooking,
+  };
+};
+
+/**
+ * Marks a Checkout Session that never produced a payment as failed/expired
+ * and frees the held slot. An already-settled payment is never downgraded.
+ */
+const failCheckoutSession = async (session, eventId, finalStatus) => {
+  const transaction = await findTransactionForCheckoutSession(session);
+
+  if (!transaction) return { updated: false, reason: "no_transaction" };
+  if (isPaidTransaction(transaction)) {
+    return { updated: false, reason: "already_paid" };
+  }
+
+  // A newer Checkout Session for the same booking supersedes this one (the
+  // patient pressed Pay Now again): only the session the record currently
+  // waits on may expire or fail it.
+  if (
+    transaction.stripeSessionId &&
+    transaction.stripeSessionId !== String(session?.id || "")
+  ) {
+    return { updated: false, reason: "stale_session" };
+  }
+
+  if (
+    eventId &&
+    Array.isArray(transaction.processedEventIds) &&
+    transaction.processedEventIds.includes(eventId)
+  ) {
+    return { updated: false, reason: "duplicate_event" };
+  }
+
+  const now = new Date();
+  const timestampField = finalStatus === "expired" ? "expiredAt" : "failedAt";
+
+  const updated = await transactionsCollection.findOneAndUpdate(
+    { _id: transaction._id, paymentStatus: { $nin: PAID_TRANSACTION_STATUSES } },
+    {
+      $set: {
+        paymentStatus: finalStatus,
+        updatedAt: now,
+        [timestampField]: now,
+      },
+    },
+    { returnDocument: "after" },
+  );
+
+  if (eventId) {
+    await transactionsCollection.updateOne(
+      { _id: transaction._id },
+      { $addToSet: { processedEventIds: eventId } },
+    );
+  }
+
+  if (!transaction.appointmentId) return { updated: Boolean(updated) };
+
+  const released = await releasePendingReservation(transaction.appointmentId);
+
+  return {
+    updated: Boolean(updated),
+    released: released.released,
+    slotReleased: Boolean(released.slotReleased),
+    reason: released.reason,
+  };
+};
+
+// ----------------------------------------------
+// POST /api/payments/checkout — price a booking from MongoDB and stage the
+// payment record. The slot is (re)reserved atomically here, at payment start.
+// ----------------------------------------------
+
+const createCheckoutIntent = async (req, res) => {
+  try {
+    const bookingIdRaw = String(req.body?.bookingId ?? "").trim();
+
+    if (!isObjectIdString(bookingIdRaw)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid booking ID",
+      });
+    }
+
+    const booking = await appointmentsCollection.findOne({
+      _id: { $in: objectIdVariants(bookingIdRaw) },
+    });
+
+    if (!booking) {
+      return res.status(404).json({
+        success: false,
+        message: "Booking not found",
+      });
+    }
+
+    if (!isOwnedByPatient(req.patient.patientId, booking.patientId)) {
+      return res.status(403).json({
+        success: false,
+        message: "You can only pay for your own bookings",
+      });
+    }
+
+    if (mapKey(booking.patientId) === mapKey(booking.doctorId)) {
+      return res.status(403).json({
+        success: false,
+        message: "You cannot book a consultation with yourself",
+      });
+    }
+
+    const bookingState = normalizeAppointmentStatus(
+      booking.status ?? booking.bookingStatus,
+    );
+
+    if (bookingState === "confirmed" || bookingState === "completed") {
+      return res.status(409).json({
+        success: false,
+        message: `This booking is already ${bookingState} and does not need payment.`,
+      });
+    }
+
+    if (bookingState === "cancelled") {
+      return res.status(409).json({
+        success: false,
+        message:
+          "This booking was cancelled. Please book a new consultation slot.",
+      });
+    }
+
+    if (formatBookingPaymentStatus(booking.paymentStatus) === "Paid") {
+      return res.status(409).json({
+        success: false,
+        message: "This booking has already been paid for.",
+      });
+    }
+
+    const doctor = await userCollection.findOne({
+      _id: { $in: objectIdVariants(booking.doctorId) },
+      role: { $regex: /^\s*doctor\s*$/i },
+    });
+
+    if (!doctor) {
+      return res.status(404).json({
+        success: false,
+        message: "Doctor not found",
+      });
+    }
+
+    if (
+      String(doctor.accountStatus || "")
+        .trim()
+        .toLowerCase() === "suspended"
+    ) {
+      return res.status(409).json({
+        success: false,
+        message: "This doctor account is suspended and cannot accept payments",
+      });
+    }
+
+    if (!isDoctorApprovedForBooking(doctor)) {
+      return res.status(409).json({
+        success: false,
+        message: "This specialist is not currently accepting bookings",
+      });
+    }
+
+    const slot = booking.slotId
+      ? await slotsCollection.findOne({
+          _id: { $in: objectIdVariants(booking.slotId) },
+        })
+      : null;
+
+    if (!slot) {
+      return res.status(409).json({
+        success: false,
+        message: "The consultation slot for this booking no longer exists",
+      });
+    }
+
+    if (!isOwnedByPatient(booking.doctorId, slot.doctorId)) {
+      return res.status(409).json({
+        success: false,
+        message: "The consultation slot does not belong to this doctor",
+      });
+    }
+
+    if (isSlotExpired(slot)) {
+      return res.status(409).json({
+        success: false,
+        message: "This consultation slot has already passed",
+      });
+    }
+
+    // The price always comes from MongoDB (per-slot fee first, then the fee
+    // stored on the booking, then the doctor profile) — never from the client.
+    const slotFee = toNumber(slot.fee, NaN);
+    const bookingFee = toNumber(booking.fee, NaN);
+    const doctorFee = toNumber(doctor.consultationFee, NaN);
+    const amount = [slotFee, bookingFee, doctorFee].find(
+      (value) => Number.isFinite(value) && value > 0,
+    );
+
+    if (amount === undefined) {
+      return res.status(409).json({
+        success: false,
+        message: "This consultation slot has no valid fee configured",
+      });
+    }
+
+    const currency = String(booking.currency || "BDT").toUpperCase();
+
+    // Atomically (re)claim the slot for this booking. A slot already held by
+    // another appointment can never be paid for.
+    const now = new Date();
+    let heldByBooking = false;
+
+    if (normalizeSlotStatus(slot.status) !== "booked") {
+      // Released earlier (cancel/expiry): reserve it again at payment start.
+      const reclaimed = await slotsCollection.findOneAndUpdate(
+        { _id: slot._id, status: { $regex: /^\s*available\s*$/i } },
+        {
+          $set: {
+            status: "Booked",
+            bookedBy: booking.patientId,
+            bookedAt: now,
+            appointmentId: booking._id,
+            updatedAt: now,
+          },
+        },
+        { returnDocument: "after" },
+      );
+
+      heldByBooking = Boolean(reclaimed);
+    } else {
+      heldByBooking =
+        slot.appointmentId !== null &&
+        slot.appointmentId !== undefined &&
+        mapKey(slot.appointmentId) === mapKey(booking._id);
+    }
+
+    if (!heldByBooking) {
+      return res.status(409).json({
+        success: false,
+        message:
+          "This consultation slot is no longer available. Please choose another slot.",
+      });
+    }
+
+    // This booking holds the slot again, so re-arm the unique active-booking
+    // index for it (release cleared the flag).
+    await appointmentsCollection.updateOne(
+      { _id: booking._id },
+      {
+        $set: { bookingActive: true, updatedAt: now },
+        $unset: { reservationReleasedAt: "" },
+      },
+    );
+
+    const paidTransaction = await transactionsCollection.findOne({
+      appointmentId: { $in: objectIdVariants(booking._id) },
+      paymentStatus: { $in: PAID_TRANSACTION_STATUSES },
+    });
+
+    if (paidTransaction) {
+      return res.status(409).json({
+        success: false,
+        message: "This booking has already been paid for.",
+      });
+    }
+
+    // Stage (or reuse) the payment record — one record per appointment keeps
+    // payment history duplicate-free across retries.
+    let transaction = await findLatestTransactionForAppointment(booking._id);
+
+    if (transaction) {
+      const reused = await transactionsCollection.findOneAndUpdate(
+        {
+          _id: transaction._id,
+          paymentStatus: { $nin: PAID_TRANSACTION_STATUSES },
+        },
+        {
+          $set: {
+            amount,
+            currency,
+            paymentStatus: "pending",
+            paymentMethod: "stripe_checkout",
+            patientId: booking.patientId,
+            patientName: booking.patientName,
+            userId: booking.patientId,
+            doctorId: booking.doctorId,
+            doctorName: booking.doctorName,
+            slotId: booking.slotId ?? null,
+            updatedAt: now,
+          },
+          $unset: { cancelledAt: "", expiredAt: "", failedAt: "", paidAt: "" },
+        },
+        { returnDocument: "after" },
+      );
+
+      if (!reused) {
+        return res.status(409).json({
+          success: false,
+          message: "This booking has already been paid for.",
+        });
+      }
+
+      transaction = reused;
+    } else {
+      const document = {
+        transactionId: `cs_tx_${crypto.randomUUID()}`,
+        patientId: booking.patientId,
+        patientName: booking.patientName,
+        userId: booking.patientId,
+        doctorId: booking.doctorId,
+        doctorName: booking.doctorName,
+        appointmentId: booking._id,
+        slotId: booking.slotId ?? null,
+        amount,
+        currency,
+        paymentMethod: "stripe_checkout",
+        paymentStatus: "pending",
+        processedEventIds: [],
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      const inserted = await transactionsCollection.insertOne(document);
+      transaction = { ...document, _id: inserted.insertedId };
+    }
+
+    return res.status(200).json({
+      success: true,
+      message:
+        "Checkout is ready. Your slot stays reserved until payment completes.",
+      data: {
+        transactionId: String(transaction._id),
+        transactionPublicId: String(transaction.transactionId),
+        bookingId: String(booking._id),
+        appointmentId: String(booking._id),
+        slotId: booking.slotId ? String(booking.slotId) : null,
+        doctorId: String(booking.doctorId),
+        patientId: String(booking.patientId),
+        doctorName: String(booking.doctorName || doctor.name || "Doctor"),
+        date: toDateOnlyString(booking.date),
+        startTime: String(booking.startTime || ""),
+        endTime: String(booking.endTime || ""),
+        mode: normalizeConsultationMode(booking.mode),
+        amount,
+        currency,
+        paymentStatus: "pending",
+      },
+    });
+  } catch (error) {
+    if (error?.code === 11000) {
+      return res.status(409).json({
+        success: false,
+        message:
+          "This consultation slot has already been booked. Please choose another slot.",
+      });
+    }
+
+    console.error("Create checkout error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to start checkout",
+    });
+  }
+};
+
+app.post(
+  ["/api/payments/checkout", "/payments/checkout"],
+  verifyPatient,
+  createCheckoutIntent,
+);
+
+// ----------------------------------------------
+// POST /api/payments/session — remember which Stripe Checkout Session belongs
+// to this payment so the webhook, the success page and the cancel page can all
+// correlate back to the same record.
+// ----------------------------------------------
+
+const attachCheckoutSession = async (req, res) => {
+  try {
+    const bookingIdRaw = String(req.body?.bookingId ?? "").trim();
+    const sessionIdRaw = String(req.body?.sessionId ?? "").trim();
+
+    if (!isObjectIdString(bookingIdRaw)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid booking ID",
+      });
+    }
+
+    if (!/^cs_[A-Za-z0-9_]+$/.test(sessionIdRaw)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid Stripe Checkout Session id",
+      });
+    }
+
+    const booking = await appointmentsCollection.findOne({
+      _id: { $in: objectIdVariants(bookingIdRaw) },
+    });
+
+    if (!booking) {
+      return res.status(404).json({
+        success: false,
+        message: "Booking not found",
+      });
+    }
+
+    if (!isOwnedByPatient(req.patient.patientId, booking.patientId)) {
+      return res.status(403).json({
+        success: false,
+        message: "You can only access your own bookings",
+      });
+    }
+
+    const transaction = await findLatestTransactionForAppointment(booking._id);
+
+    if (!transaction) {
+      return res.status(404).json({
+        success: false,
+        message: "No payment is in progress for this booking",
+      });
+    }
+
+    const updated = await transactionsCollection.findOneAndUpdate(
+      {
+        _id: transaction._id,
+        paymentStatus: { $nin: PAID_TRANSACTION_STATUSES },
+      },
+      {
+        $set: {
+          stripeSessionId: sessionIdRaw,
+          updatedAt: new Date(),
+        },
+      },
+      { returnDocument: "after" },
+    );
+
+    if (!updated) {
+      return res.status(409).json({
+        success: false,
+        message: "This booking has already been paid for.",
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Checkout Session linked to the payment record",
+      data: {
+        transactionId: String(updated._id),
+        bookingId: String(booking._id),
+        stripeSessionId: sessionIdRaw,
+      },
+    });
+  } catch (error) {
+    console.error("Attach checkout session error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to store the checkout session",
+    });
+  }
+};
+
+app.post(
+  ["/api/payments/session", "/payments/session"],
+  verifyPatient,
+  attachCheckoutSession,
+);
+
+// ----------------------------------------------
+// POST /api/payments/verify — owner-scoped payment + booking status for the
+// success page. Never trusts the caller: ownership comes from the Better Auth
+// JWT, and when this server holds the Stripe secret key the Checkout Session
+// is re-read from Stripe directly before anything is settled.
+// ----------------------------------------------
+
+const verifyCheckoutPayment = async (req, res) => {
+  try {
+    const sessionIdRaw = String(req.body?.sessionId ?? "").trim();
+    const bookingIdRaw = String(req.body?.bookingId ?? "").trim();
+
+    if (!sessionIdRaw && !bookingIdRaw) {
+      return res.status(400).json({
+        success: false,
+        message: "A booking id or Stripe session id is required",
+      });
+    }
+
+    let transaction = null;
+
+    if (sessionIdRaw) {
+      transaction = await transactionsCollection.findOne({
+        stripeSessionId: sessionIdRaw,
+      });
+    }
+
+    if (!transaction && isObjectIdString(bookingIdRaw)) {
+      transaction = await findLatestTransactionForAppointment(bookingIdRaw);
+    }
+
+    if (!transaction) {
+      return res.status(404).json({
+        success: false,
+        message: "Payment record not found",
+      });
+    }
+
+    // A session id that does not match the located record is treated as
+    // "not found" instead of leaking whether the record exists.
+    if (
+      sessionIdRaw &&
+      transaction.stripeSessionId &&
+      transaction.stripeSessionId !== sessionIdRaw
+    ) {
+      return res.status(404).json({
+        success: false,
+        message: "Payment record not found",
+      });
+    }
+
+    if (!isOwnedByPatient(req.patient.patientId, transaction.patientId)) {
+      return res.status(403).json({
+        success: false,
+        message: "You can only verify your own payments",
+      });
+    }
+
+    // Optional direct verification: with STRIPE_SECRET_KEY available to this
+    // server, re-read the Checkout Session from Stripe and settle from that
+    // verified answer instead of waiting for the webhook.
+    if (
+      stripeClient &&
+      transaction.stripeSessionId &&
+      !isPaidTransaction(transaction)
+    ) {
+      try {
+        const session = await stripeClient.checkout.sessions.retrieve(
+          transaction.stripeSessionId,
+        );
+
+        await settleCheckoutSession(session, null);
+      } catch (stripeError) {
+        console.error(
+          "Stripe session re-verification failed:",
+          stripeError?.message || stripeError,
+        );
+      }
+    }
+
+    const [freshTransaction, booking] = await Promise.all([
+      transactionsCollection.findOne({ _id: transaction._id }),
+      transaction.appointmentId
+        ? appointmentsCollection.findOne({
+            _id: { $in: objectIdVariants(transaction.appointmentId) },
+          })
+        : null,
+    ]);
+
+    if (!booking || !isOwnedByPatient(req.patient.patientId, booking.patientId)) {
+      return res.status(403).json({
+        success: false,
+        message: "You can only verify your own payments",
+      });
+    }
+
+    const paymentStatus = String(
+      freshTransaction?.paymentStatus ?? transaction.paymentStatus ?? "pending",
+    )
+      .trim()
+      .toLowerCase();
+
+    return res.status(200).json({
+      success: true,
+      message: "Payment status retrieved",
+      data: {
+        paymentStatus,
+        appointmentStatus: normalizeAppointmentStatus(
+          booking.status ?? booking.bookingStatus,
+        ),
+        amount: toNumber(freshTransaction?.amount ?? transaction.amount, 0),
+        currency: String(
+          freshTransaction?.currency ?? transaction.currency ?? "BDT",
+        ).toUpperCase(),
+        paidAt: toIsoString(freshTransaction?.paidAt ?? null),
+        stripeSessionId: freshTransaction?.stripeSessionId || null,
+        transactionId: String(transaction._id),
+        bookingId: String(booking._id),
+        booking: serializeBooking(booking, null),
+      },
+    });
+  } catch (error) {
+    console.error("Verify payment error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to verify payment",
+    });
+  }
+};
 
 app.post(
   ["/api/payments/verify", "/payments/verify"],
   verifyPatient,
-  async (_req, res) => {
-    res.status(501).json({
-      success: false,
-      message:
-        "Payment verification is not enabled yet. Connect a payment gateway and verify its server callback before marking bookings as paid.",
-    });
-  },
+  verifyCheckoutPayment,
 );
+
+// ----------------------------------------------
+// POST /api/payments/release — release the pending reservation of an unpaid
+// booking (used by the cancel page). Confirmed, completed or already-paid
+// bookings are never released or cancelled here.
+// ----------------------------------------------
+
+const releaseCheckoutReservation = async (req, res) => {
+  try {
+    const bookingIdRaw = String(req.body?.bookingId ?? "").trim();
+
+    if (!isObjectIdString(bookingIdRaw)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid booking ID",
+      });
+    }
+
+    const booking = await appointmentsCollection.findOne({
+      _id: { $in: objectIdVariants(bookingIdRaw) },
+    });
+
+    if (!booking) {
+      return res.status(404).json({
+        success: false,
+        message: "Booking not found",
+      });
+    }
+
+    if (!isOwnedByPatient(req.patient.patientId, booking.patientId)) {
+      return res.status(403).json({
+        success: false,
+        message: "You can only manage your own bookings",
+      });
+    }
+
+    const bookingState = normalizeAppointmentStatus(
+      booking.status ?? booking.bookingStatus,
+    );
+
+    if (bookingState !== "pending") {
+      return res.status(409).json({
+        success: false,
+        message: `This booking is already ${bookingState}. No reservation was released.`,
+        data: {
+          released: false,
+          slotReleased: false,
+          booking: serializeBooking(booking, null),
+        },
+      });
+    }
+
+    if (formatBookingPaymentStatus(booking.paymentStatus) === "Paid") {
+      return res.status(409).json({
+        success: false,
+        message: "This booking has already been paid for. No reservation was released.",
+        data: {
+          released: false,
+          slotReleased: false,
+          booking: serializeBooking(booking, null),
+        },
+      });
+    }
+
+    const now = new Date();
+
+    // Abandon any unfinished payment attempt for this booking (paid records
+    // are excluded by the filter, so a racing settlement always wins).
+    await transactionsCollection.updateMany(
+      {
+        appointmentId: { $in: objectIdVariants(booking._id) },
+        paymentStatus: { $nin: PAID_TRANSACTION_STATUSES },
+      },
+      {
+        $set: {
+          paymentStatus: "cancelled",
+          cancelledAt: now,
+          updatedAt: now,
+        },
+      },
+    );
+
+    const releaseResult = await releasePendingReservation(booking._id);
+
+    if (!releaseResult.released) {
+      // Raced with a webhook — re-read so the caller gets the real state.
+      const fresh = await appointmentsCollection.findOne({
+        _id: { $in: objectIdVariants(booking._id) },
+      });
+
+      const freshState = fresh
+        ? normalizeAppointmentStatus(fresh.status ?? fresh.bookingStatus)
+        : bookingState;
+      const freshPaid =
+        fresh && formatBookingPaymentStatus(fresh.paymentStatus) === "Paid";
+
+      if (fresh && (freshState !== "pending" || freshPaid)) {
+        return res.status(409).json({
+          success: false,
+          message: `This booking is already ${freshPaid ? "paid" : freshState}. No reservation was released.`,
+          data: {
+            released: false,
+            slotReleased: false,
+            booking: serializeBooking(fresh, null),
+          },
+        });
+      }
+
+      return res.status(200).json({
+        success: true,
+        message: "There was no active reservation to release",
+        data: {
+          released: false,
+          slotReleased: false,
+          booking: serializeBooking(fresh ?? booking, null),
+        },
+      });
+    }
+
+    const releasedBooking = releaseResult.appointment ?? booking;
+
+    return res.status(200).json({
+      success: true,
+      message: releaseResult.slotReleased
+        ? "Your consultation slot has been released. The booking stays unpaid, so you can try again or pick another slot."
+        : "Your booking is no longer holding a slot. You can try again or pick another slot.",
+      data: {
+        released: true,
+        slotReleased: Boolean(releaseResult.slotReleased),
+        booking: serializeBooking(releasedBooking, null),
+      },
+    });
+  } catch (error) {
+    console.error("Release payment reservation error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to release the reservation",
+    });
+  }
+};
+
+app.post(
+  ["/api/payments/release", "/payments/release"],
+  verifyPatient,
+  releaseCheckoutReservation,
+);
+
+// ----------------------------------------------
+// POST /api/payments/webhook — Stripe's server-to-server callback. Mounted
+// behind the raw-body parser registered at the top of this file, verified
+// with `STRIPE_WEBHOOK_SECRET`, and idempotent through `processedEventIds`.
+// ----------------------------------------------
+
+const handleStripeWebhook = async (req, res) => {
+  if (!stripeWebhookSecret) {
+    console.error(
+      "Stripe webhook received but STRIPE_WEBHOOK_SECRET is not set. " +
+        "Add it to server-2/.env (Stripe Dashboard -> Developers -> Webhooks) so payments can be confirmed.",
+    );
+
+    return res
+      .status(500)
+      .json({ error: "Webhook signing secret is not configured" });
+  }
+
+  if (!Buffer.isBuffer(req.body)) {
+    return res
+      .status(400)
+      .json({ error: "Stripe webhook requires the raw request body" });
+  }
+
+  const signature = req.headers["stripe-signature"];
+
+  if (!signature) {
+    return res.status(400).json({ error: "Missing Stripe-Signature header" });
+  }
+
+  let event;
+
+  try {
+    event = stripeVerifier.webhooks.constructEvent(
+      req.body,
+      signature,
+      stripeWebhookSecret,
+    );
+  } catch (error) {
+    console.error(
+      "Stripe webhook signature verification failed:",
+      error?.message || error,
+    );
+
+    return res
+      .status(400)
+      .json({ error: `Webhook Error: ${error?.message || "invalid signature"}` });
+  }
+
+  try {
+    switch (event.type) {
+      case "checkout.session.completed": {
+        const session = event.data.object;
+
+        if (
+          session.payment_status === "paid" ||
+          session.payment_status === "no_payment_required"
+        ) {
+          const result = await settleCheckoutSession(session, event.id);
+
+          console.log(
+            "Stripe webhook: checkout.session.completed",
+            session.id,
+            result,
+          );
+        } else {
+          // Async payment methods (bank transfer, etc.) settle later through
+          // checkout.session.async_payment_succeeded.
+          console.log(
+            "Stripe webhook: checkout session completed with payment_status",
+            session.payment_status,
+            session.id,
+          );
+        }
+        break;
+      }
+
+      case "checkout.session.async_payment_succeeded": {
+        const session = event.data.object;
+        const result = await settleCheckoutSession(session, event.id);
+
+        console.log(
+          "Stripe webhook: checkout.session.async_payment_succeeded",
+          session.id,
+          result,
+        );
+        break;
+      }
+
+      case "checkout.session.async_payment_failed": {
+        const session = event.data.object;
+        const result = await failCheckoutSession(session, event.id, "failed");
+
+        console.log(
+          "Stripe webhook: checkout.session.async_payment_failed",
+          session.id,
+          result,
+        );
+        break;
+      }
+
+      case "checkout.session.expired": {
+        const session = event.data.object;
+        const result = await failCheckoutSession(session, event.id, "expired");
+
+        console.log(
+          "Stripe webhook: checkout.session.expired",
+          session.id,
+          result,
+        );
+        break;
+      }
+
+      default:
+        // Other Stripe events don't change CareSync booking state.
+        break;
+    }
+
+    return res.status(200).json({ received: true });
+  } catch (error) {
+    console.error("Stripe webhook handling error:", error);
+
+    // 500 makes Stripe retry; every settlement write is idempotent.
+    return res.status(500).json({ error: "Webhook handler failed" });
+  }
+};
+
+app.post("/api/payments/webhook", handleStripeWebhook);
 
 // ======================================
 // Admin Dashboard
