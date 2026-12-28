@@ -14,14 +14,17 @@ const PORT = process.env.PORT || 5000;
 // `STRIPE_WEBHOOK_SECRET` for signature verification; `STRIPE_SECRET_KEY` is
 // optional here and lets Express re-verify a Checkout Session directly
 // (e.g. from POST /api/payments/verify) instead of only via webhooks.
-const stripeWebhookSecret = String(process.env.STRIPE_WEBHOOK_SECRET || "").trim();
+const stripeWebhookSecret = String(
+  process.env.STRIPE_WEBHOOK_SECRET || "",
+).trim();
 const stripeClient = process.env.STRIPE_SECRET_KEY
   ? new Stripe(process.env.STRIPE_SECRET_KEY)
   : null;
 // `constructEvent()` is pure cryptography and never calls the Stripe API, so
 // a placeholder key keeps webhook verification working when only the webhook
 // secret is configured on this server.
-const stripeVerifier = stripeClient ?? new Stripe("sk_placeholder_webhook_only");
+const stripeVerifier =
+  stripeClient ?? new Stripe("sk_placeholder_webhook_only");
 
 const app = express();
 
@@ -132,10 +135,7 @@ const ensureBookingIndexes = async () => {
       reviewsCollection.createIndex({ doctorId: 1, createdAt: -1 }),
     ]);
   } catch (error) {
-    console.warn(
-      "Could not ensure booking indexes:",
-      error?.message || error,
-    );
+    console.warn("Could not ensure booking indexes:", error?.message || error);
   }
 };
 
@@ -307,7 +307,9 @@ const verifyDoctor = async (req, res, next) => {
     // keeps them from appearing as available for new appointments. Existing
     // appointment records are never touched by suspension.
     if (
-      String(doctor.accountStatus || "").trim().toLowerCase() === "suspended"
+      String(doctor.accountStatus || "")
+        .trim()
+        .toLowerCase() === "suspended"
     ) {
       return res.status(403).json({
         success: false,
@@ -861,7 +863,9 @@ const objectIdVariants = (value) => {
 };
 
 const mapKey = (value) =>
-  value === null || value === undefined ? "" : String(value).trim().toLowerCase();
+  value === null || value === undefined
+    ? ""
+    : String(value).trim().toLowerCase();
 
 const toNumber = (value, fallback = 0) => {
   const number = Number(value);
@@ -873,7 +877,9 @@ const toDateOnlyString = (value) => {
   if (!value) return "";
 
   if (value instanceof Date) {
-    return Number.isNaN(value.getTime()) ? "" : value.toISOString().slice(0, 10);
+    return Number.isNaN(value.getTime())
+      ? ""
+      : value.toISOString().slice(0, 10);
   }
 
   const raw = String(value).trim();
@@ -883,7 +889,9 @@ const toDateOnlyString = (value) => {
 
   const parsed = new Date(raw);
 
-  return Number.isNaN(parsed.getTime()) ? raw : parsed.toISOString().slice(0, 10);
+  return Number.isNaN(parsed.getTime())
+    ? raw
+    : parsed.toISOString().slice(0, 10);
 };
 
 const toIsoString = (value) => {
@@ -898,10 +906,17 @@ const toIsoString = (value) => {
   return Number.isNaN(parsed.getTime()) ? String(value) : parsed.toISOString();
 };
 
-const APPOINTMENT_STATUS_VALUES = ["pending", "confirmed", "completed", "cancelled"];
+const APPOINTMENT_STATUS_VALUES = [
+  "pending",
+  "confirmed",
+  "completed",
+  "cancelled",
+];
 
 const normalizeAppointmentStatus = (value) => {
-  const status = String(value ?? "").trim().toLowerCase();
+  const status = String(value ?? "")
+    .trim()
+    .toLowerCase();
 
   if (status === "canceled") return "cancelled";
   if (status === "complete") return "completed";
@@ -911,10 +926,14 @@ const normalizeAppointmentStatus = (value) => {
 };
 
 const isPendingAppointmentStatus = (value) =>
-  String(value ?? "").trim().toLowerCase() === "pending";
+  String(value ?? "")
+    .trim()
+    .toLowerCase() === "pending";
 
 const normalizeConsultationMode = (value) => {
-  const mode = String(value ?? "").trim().toLowerCase();
+  const mode = String(value ?? "")
+    .trim()
+    .toLowerCase();
 
   if (["online", "video", "virtual", "telemedicine", "remote"].includes(mode)) {
     return "Online";
@@ -967,7 +986,9 @@ const PAYMENT_FAILED_VALUES = [
 ];
 
 const normalizePaymentStatus = (value) => {
-  const status = String(value ?? "").trim().toLowerCase();
+  const status = String(value ?? "")
+    .trim()
+    .toLowerCase();
 
   if (PAYMENT_SUCCESS_VALUES.includes(status)) return "success";
   if (PAYMENT_PENDING_VALUES.includes(status)) return "pending";
@@ -1044,7 +1065,11 @@ const verifyPatient = async (req, res, next) => {
       });
     }
 
-    if (String(patient.role || "").trim().toLowerCase() !== "patient") {
+    if (
+      String(patient.role || "")
+        .trim()
+        .toLowerCase() !== "patient"
+    ) {
       return res.status(403).json({
         success: false,
         message: "Only patients can access the patient dashboard.",
@@ -1100,7 +1125,9 @@ const isOwnedByPatient = (patientId, ownerId) => {
 
   const ownerKey = mapKey(ownerId);
 
-  return objectIdVariants(patientId).some((variant) => mapKey(variant) === ownerKey);
+  return objectIdVariants(patientId).some(
+    (variant) => mapKey(variant) === ownerKey,
+  );
 };
 
 // ======================================
@@ -1109,7 +1136,9 @@ const isOwnedByPatient = (patientId, ownerId) => {
 
 const buildDoctorMap = async (doctorIds) => {
   const uniqueIds = [
-    ...new Set(doctorIds.filter(isObjectIdString).map((id) => id.toLowerCase())),
+    ...new Set(
+      doctorIds.filter(isObjectIdString).map((id) => id.toLowerCase()),
+    ),
   ];
 
   if (!uniqueIds.length) return new Map();
@@ -1156,7 +1185,10 @@ const serializeAppointment = (doc, doctorMap, slotMap) => {
 
   return {
     id: String(doc._id),
-    patientId: doc.patientId !== null && doc.patientId !== undefined ? String(doc.patientId) : "",
+    patientId:
+      doc.patientId !== null && doc.patientId !== undefined
+        ? String(doc.patientId)
+        : "",
     patientName: doc.patientName || "",
     doctorId,
     doctorName: doc.doctorName || doctor?.name || slot?.doctorName || "Doctor",
@@ -1169,11 +1201,7 @@ const serializeAppointment = (doc, doctorMap, slotMap) => {
       doctor?.specialtyTitle ||
       "",
     clinicName:
-      doc.clinicName ||
-      doc.clinic ||
-      slot?.clinicId ||
-      doctor?.clinic ||
-      "",
+      doc.clinicName || doc.clinic || slot?.clinicId || doctor?.clinic || "",
     date: toDateOnlyString(doc.date ?? doc.appointmentDate),
     startTime: doc.startTime || slot?.startTime || "",
     endTime: doc.endTime || slot?.endTime || "",
@@ -1201,7 +1229,9 @@ const enrichAppointments = async (docs) => {
 
   const slotIds = docs
     .map((doc) => getAppointmentSlotId(doc))
-    .filter((slotId) => slotId !== null && slotId !== undefined && slotId !== "")
+    .filter(
+      (slotId) => slotId !== null && slotId !== undefined && slotId !== "",
+    )
     .map(String);
 
   const slotMap = await buildSlotMap(slotIds);
@@ -1310,12 +1340,17 @@ const serializeTransaction = (doc, context) => {
         ? String(doc.appointmentId)
         : null,
     doctorId,
-    doctorName: doc.doctorName || doctor?.name || appointment?.doctorName || "Doctor",
+    doctorName:
+      doc.doctorName || doctor?.name || appointment?.doctorName || "Doctor",
     patientName: doc.patientName || context.patientName || "",
     amount: toNumber(doc.amount ?? doc.fee ?? doc.total ?? appointment?.fee, 0),
     currency: String(doc.currency || "BDT").toUpperCase(),
     paymentMethod:
-      doc.paymentMethod || doc.method || doc.gateway || doc.provider || "Not specified",
+      doc.paymentMethod ||
+      doc.method ||
+      doc.gateway ||
+      doc.provider ||
+      "Not specified",
     paymentStatus,
     paymentDate: toIsoString(paymentDate),
     createdAt: toIsoString(doc.createdAt),
@@ -1348,7 +1383,10 @@ const buildTransactionContext = async (docs) => {
         .toArray()
     : [];
   const appointmentMap = new Map(
-    appointmentDocs.map((appointment) => [mapKey(appointment._id), appointment]),
+    appointmentDocs.map((appointment) => [
+      mapKey(appointment._id),
+      appointment,
+    ]),
   );
 
   const doctorIds = new Set();
@@ -1395,7 +1433,11 @@ const releaseReservedSlot = async (slotIdValue, appointmentId) => {
 
     if (!slot) return false;
 
-    if (String(slot.status || "").trim().toLowerCase() !== "booked") {
+    if (
+      String(slot.status || "")
+        .trim()
+        .toLowerCase() !== "booked"
+    ) {
       return false;
     }
 
@@ -1475,10 +1517,7 @@ const getPatientAppointments = async (req, res) => {
 };
 
 app.get(
-  [
-    "/api/appointments/patient/:patientId",
-    "/appointments/patient/:patientId",
-  ],
+  ["/api/appointments/patient/:patientId", "/appointments/patient/:patientId"],
   verifyPatient,
   getPatientAppointments,
 );
@@ -1874,10 +1913,15 @@ const writeReceiptPdf = (doc, transaction, patient) => {
     .font("Helvetica-Bold")
     .fontSize(22)
     .fillColor("#065f46")
-    .text(formatReceiptAmount(transaction.amount, transaction.currency), margin + 18, y + 30, {
-      width: contentWidth - 36,
-      align: "right",
-    });
+    .text(
+      formatReceiptAmount(transaction.amount, transaction.currency),
+      margin + 18,
+      y + 30,
+      {
+        width: contentWidth - 36,
+        align: "right",
+      },
+    );
   y += 84 + 28;
 
   // Footer
@@ -1941,24 +1985,23 @@ const downloadPaymentReceipt = async (req, res) => {
       req.patient.name,
     );
 
-    if (!serializedTransaction || serializedTransaction.paymentStatus !== "success") {
+    if (
+      !serializedTransaction ||
+      serializedTransaction.paymentStatus !== "success"
+    ) {
       return res.status(400).json({
         success: false,
         message: "Receipts are only available for successful payments",
       });
     }
 
-    const safeTransactionId = String(serializedTransaction.transactionId).replace(
-      /[^a-zA-Z0-9_-]/g,
-      "_",
-    );
+    const safeTransactionId = String(
+      serializedTransaction.transactionId,
+    ).replace(/[^a-zA-Z0-9_-]/g, "_");
     const filename = `CareSync-Receipt-${safeTransactionId}.pdf`;
 
     res.setHeader("Content-Type", "application/pdf");
-    res.setHeader(
-      "Content-Disposition",
-      `attachment; filename="${filename}"`,
-    );
+    res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
     res.setHeader("Cache-Control", "no-store");
 
     const doc = new PDFDocument({
@@ -2093,10 +2136,16 @@ const formatBookingPaymentStatus = (value) => {
   if (PAYMENT_SUCCESS_VALUES.includes(lower)) return "Paid";
   if (lower === "cancelled" || lower === "canceled") return "Cancelled";
   if (lower === "expired") return "Expired";
-  if (lower === "failed" || lower === "failure" || lower === "declined" || lower === "error") {
+  if (
+    lower === "failed" ||
+    lower === "failure" ||
+    lower === "declined" ||
+    lower === "error"
+  ) {
     return "Failed";
   }
-  if (PAYMENT_PENDING_VALUES.includes(lower) || lower === "pending") return "Pending";
+  if (PAYMENT_PENDING_VALUES.includes(lower) || lower === "pending")
+    return "Pending";
   if (lower === "refunded" || lower === "refund") return "Refunded";
 
   return raw;
@@ -2121,10 +2170,7 @@ const serializeBooking = (doc, doctor = null) => {
     doctorName: doc.doctorName || doctor?.name || "Doctor",
     doctorImage: doc.doctorImage || doctor?.image || null,
     department:
-      doc.department ||
-      doctor?.department ||
-      doctor?.specialtyTitle ||
-      "",
+      doc.department || doctor?.department || doctor?.specialtyTitle || "",
     clinicName: doc.clinicName || doc.clinic || doctor?.clinic || "",
     date: toDateOnlyString(doc.date ?? doc.appointmentDate),
     startTime: doc.startTime || "",
@@ -2306,7 +2352,8 @@ const createBooking = async (req, res) => {
     if (!isOwnedByPatient(doctor._id, slot.doctorId)) {
       return res.status(400).json({
         success: false,
-        message: "The selected consultation slot does not belong to this doctor",
+        message:
+          "The selected consultation slot does not belong to this doctor",
       });
     }
 
@@ -2710,7 +2757,9 @@ const CLOSED_UNPAID_STATUSES = ["cancelled", "canceled", "failed", "expired"];
 
 const isPaidTransaction = (transaction) =>
   PAID_TRANSACTION_STATUSES.includes(
-    String(transaction?.paymentStatus ?? "").trim().toLowerCase(),
+    String(transaction?.paymentStatus ?? "")
+      .trim()
+      .toLowerCase(),
   );
 
 /** Newest payment record for an appointment (ObjectId or string id). */
@@ -2772,8 +2821,9 @@ const releasePendingReservation = async (appointmentIdValue) => {
   if (!appointment) return { released: false, reason: "not_found" };
 
   if (
-    normalizeAppointmentStatus(appointment.status ?? appointment.bookingStatus) !==
-    "pending"
+    normalizeAppointmentStatus(
+      appointment.status ?? appointment.bookingStatus,
+    ) !== "pending"
   ) {
     return { released: false, reason: "not_pending" };
   }
@@ -3133,7 +3183,9 @@ const failCheckoutSession = async (session, eventId, finalStatus) => {
     : await transactionsCollection.findOneAndUpdate(
         {
           _id: transaction._id,
-          paymentStatus: { $nin: [...PAID_TRANSACTION_STATUSES, ...CLOSED_UNPAID_STATUSES] },
+          paymentStatus: {
+            $nin: [...PAID_TRANSACTION_STATUSES, ...CLOSED_UNPAID_STATUSES],
+          },
         },
         {
           $set: {
@@ -3338,7 +3390,9 @@ const createCheckoutIntent = async (req, res) => {
       });
     }
 
-    const currency = String(booking.currency || "BDT").trim().toUpperCase();
+    const currency = String(booking.currency || "BDT")
+      .trim()
+      .toUpperCase();
 
     // CareSync consultations are charged in BDT only. Never convert the fee or
     // bill in another currency when Stripe cannot charge BDT.
@@ -3704,14 +3758,14 @@ const verifyCheckoutPayment = async (req, res) => {
 
       if (candidateSessionId) {
         try {
-          const session = await stripeClient.checkout.sessions.retrieve(
-            candidateSessionId,
-          );
+          const session =
+            await stripeClient.checkout.sessions.retrieve(candidateSessionId);
           const meta = session.metadata || {};
           const belongsToTransaction =
             String(session.id) === storedSessionId ||
             (Boolean(meta.appointmentId) &&
-              mapKey(meta.appointmentId) === mapKey(transaction.appointmentId) &&
+              mapKey(meta.appointmentId) ===
+                mapKey(transaction.appointmentId) &&
               (!meta.patientId ||
                 isOwnedByPatient(transaction.patientId, meta.patientId)));
 
@@ -3741,7 +3795,10 @@ const verifyCheckoutPayment = async (req, res) => {
         : null,
     ]);
 
-    if (!booking || !isOwnedByPatient(req.patient.patientId, booking.patientId)) {
+    if (
+      !booking ||
+      !isOwnedByPatient(req.patient.patientId, booking.patientId)
+    ) {
       return res.status(403).json({
         success: false,
         message: "You can only verify your own payments",
@@ -3843,7 +3900,8 @@ const releaseCheckoutReservation = async (req, res) => {
     if (formatBookingPaymentStatus(booking.paymentStatus) === "Paid") {
       return res.status(409).json({
         success: false,
-        message: "This booking has already been paid for. No reservation was released.",
+        message:
+          "This booking has already been paid for. No reservation was released.",
         data: {
           released: false,
           slotReleased: false,
@@ -3992,7 +4050,9 @@ const handleStripeWebhook = async (req, res) => {
 
     return res
       .status(400)
-      .json({ error: `Webhook Error: ${error?.message || "invalid signature"}` });
+      .json({
+        error: `Webhook Error: ${error?.message || "invalid signature"}`,
+      });
   }
 
   try {
@@ -4121,7 +4181,9 @@ const isDateOnlyString = (value) =>
  * filter is always valid.
  */
 const validateFilter = (res, value, allowed, label) => {
-  const raw = String(value ?? "").trim().toLowerCase();
+  const raw = String(value ?? "")
+    .trim()
+    .toLowerCase();
 
   if (raw && !allowed.includes(raw)) {
     res.status(400).json({
@@ -4150,7 +4212,9 @@ const validateDateBound = (res, value, label) => {
 };
 
 const normalizeVerificationStatus = (value) => {
-  const status = String(value ?? "").trim().toLowerCase();
+  const status = String(value ?? "")
+    .trim()
+    .toLowerCase();
 
   if (["approved", "verified", "active"].includes(status)) return "approved";
   if (["rejected", "declined", "denied"].includes(status)) return "rejected";
@@ -4160,7 +4224,9 @@ const normalizeVerificationStatus = (value) => {
 
 /** Accounts without an `accountStatus` field are active by definition. */
 const getAccountStatus = (doc) => {
-  const status = String(doc?.accountStatus ?? "").trim().toLowerCase();
+  const status = String(doc?.accountStatus ?? "")
+    .trim()
+    .toLowerCase();
 
   return status === "suspended" ? "suspended" : "active";
 };
@@ -4251,7 +4317,9 @@ const serializeAdminDoctor = (doc) => ({
 
 /** User list rows: no password, session, or other authentication material. */
 const serializeAdminUser = (doc) => {
-  const rawRole = String(doc.role || "").trim().toLowerCase();
+  const rawRole = String(doc.role || "")
+    .trim()
+    .toLowerCase();
   const role = ADMIN_ROLE_VALUES.includes(rawRole) ? rawRole : "patient";
 
   return {
@@ -4262,7 +4330,9 @@ const serializeAdminUser = (doc) => {
     image: doc.image || null,
     emailVerified: doc.emailVerified === true,
     verificationStatus:
-      role === "doctor" ? normalizeVerificationStatus(doc.verificationStatus) : null,
+      role === "doctor"
+        ? normalizeVerificationStatus(doc.verificationStatus)
+        : null,
     accountStatus: getAccountStatus(doc),
     createdAt: toIsoString(doc.createdAt),
     updatedAt: toIsoString(doc.updatedAt),
@@ -4315,7 +4385,11 @@ const verifyAdmin = async (req, res, next) => {
       });
     }
 
-    if (String(admin.role || "").trim().toLowerCase() !== "admin") {
+    if (
+      String(admin.role || "")
+        .trim()
+        .toLowerCase() !== "admin"
+    ) {
       return res.status(403).json({
         success: false,
         message: "Administrator access is required for this action.",
@@ -4382,7 +4456,9 @@ const buildDoctorListQuery = (query = {}) => {
     }
   }
 
-  const accountStatus = String(query.accountStatus || "").trim().toLowerCase();
+  const accountStatus = String(query.accountStatus || "")
+    .trim()
+    .toLowerCase();
 
   if (accountStatus === "suspended") {
     conditions.push({ accountStatus: { $regex: /^\s*suspended\s*$/i } });
@@ -4428,7 +4504,12 @@ const getAdminOverview = async (req, res) => {
         input: {
           $ifNull: [
             "$paidAt",
-            { $ifNull: ["$paymentDate", { $ifNull: ["$transactionDate", "$createdAt"] }] },
+            {
+              $ifNull: [
+                "$paymentDate",
+                { $ifNull: ["$transactionDate", "$createdAt"] },
+              ],
+            },
           ],
         },
         to: "date",
@@ -4528,10 +4609,7 @@ const getAdminOverview = async (req, res) => {
               specialty: {
                 $cond: [
                   {
-                    $in: [
-                      { $ifNull: ["$department", ""] },
-                      ["", null],
-                    ],
+                    $in: [{ $ifNull: ["$department", ""] }, ["", null]],
                   },
                   "Unspecified",
                   { $ifNull: ["$department", "Unspecified"] },
@@ -4762,7 +4840,12 @@ const findDoctorById = async (req, res) => {
     _id: { $in: objectIdVariants(id) },
   });
 
-  if (!doctor || String(doctor.role || "").trim().toLowerCase() !== "doctor") {
+  if (
+    !doctor ||
+    String(doctor.role || "")
+      .trim()
+      .toLowerCase() !== "doctor"
+  ) {
     res.status(404).json({
       success: false,
       message: "Doctor not found",
@@ -4977,7 +5060,9 @@ const updateDoctorVerificationBadge = async (req, res) => {
 
 const updateDoctorAccountStatus = async (req, res) => {
   try {
-    const status = String(req.body?.status ?? "").trim().toLowerCase();
+    const status = String(req.body?.status ?? "")
+      .trim()
+      .toLowerCase();
     const reason = String(req.body?.reason ?? "").trim();
 
     if (!["active", "suspended"].includes(status)) {
@@ -5073,13 +5158,17 @@ const buildUserListQuery = (query = {}) => {
     conditions.push({ $or: [{ name: pattern }, { email: pattern }] });
   }
 
-  const role = String(query.role || "").trim().toLowerCase();
+  const role = String(query.role || "")
+    .trim()
+    .toLowerCase();
 
   if (ADMIN_ROLE_VALUES.includes(role)) {
     conditions.push({ role: { $regex: new RegExp(`^\\s*${role}\\s*$`, "i") } });
   }
 
-  const accountStatus = String(query.accountStatus || "").trim().toLowerCase();
+  const accountStatus = String(query.accountStatus || "")
+    .trim()
+    .toLowerCase();
 
   if (accountStatus === "suspended") {
     conditions.push({ accountStatus: { $regex: /^\s*suspended\s*$/i } });
@@ -5160,7 +5249,9 @@ const getAdminUsers = async (req, res) => {
 
 const updateUserRole = async (req, res) => {
   try {
-    const role = String(req.body?.role ?? "").trim().toLowerCase();
+    const role = String(req.body?.role ?? "")
+      .trim()
+      .toLowerCase();
 
     if (!ADMIN_ROLE_VALUES.includes(role)) {
       return res.status(400).json({
@@ -5189,7 +5280,9 @@ const updateUserRole = async (req, res) => {
       });
     }
 
-    const currentRole = String(user.role || "").trim().toLowerCase();
+    const currentRole = String(user.role || "")
+      .trim()
+      .toLowerCase();
 
     if (currentRole === role) {
       return res.status(409).json({
@@ -5206,8 +5299,7 @@ const updateUserRole = async (req, res) => {
       if (adminCount <= 1) {
         return res.status(409).json({
           success: false,
-          message:
-            "Cannot change the role of the last active administrator",
+          message: "Cannot change the role of the last active administrator",
         });
       }
     }
@@ -5274,7 +5366,9 @@ const buildAppointmentListQuery = (query = {}) => {
     });
   }
 
-  const status = String(query.status || "").trim().toLowerCase();
+  const status = String(query.status || "")
+    .trim()
+    .toLowerCase();
   const statusVariants = APPOINTMENT_STATUS_VARIANTS[status];
 
   if (statusVariants) {
@@ -5341,7 +5435,13 @@ const getAdminAppointments = async (req, res) => {
         .toArray(),
     ]);
 
-    const counts = { all: 0, pending: 0, confirmed: 0, completed: 0, cancelled: 0 };
+    const counts = {
+      all: 0,
+      pending: 0,
+      confirmed: 0,
+      completed: 0,
+      cancelled: 0,
+    };
 
     for (const entry of statusRaw) {
       const status = normalizeAppointmentStatus(entry._id);
@@ -5439,7 +5539,9 @@ const buildTransactionListQuery = (query = {}) => {
     });
   }
 
-  const from = isDateOnlyString(query.from) ? `${query.from}T00:00:00.000Z` : null;
+  const from = isDateOnlyString(query.from)
+    ? `${query.from}T00:00:00.000Z`
+    : null;
   const to = isDateOnlyString(query.to) ? `${query.to}T23:59:59.999Z` : null;
 
   if (from || to) {
@@ -5506,7 +5608,9 @@ const enrichAdminTransactions = async (docs) => {
     ...new Set(
       docs
         .map((doc) => doc.patientId ?? doc.userId ?? null)
-        .filter((value) => value !== null && value !== undefined && value !== "")
+        .filter(
+          (value) => value !== null && value !== undefined && value !== "",
+        )
         .flatMap((value) => objectIdVariants(value)),
     ),
   ];
@@ -5613,7 +5717,9 @@ const isSlotExpired = (slot, now = getDhakaNow()) => {
 };
 
 const normalizeSlotStatus = (value) =>
-  String(value ?? "").trim().toLowerCase();
+  String(value ?? "")
+    .trim()
+    .toLowerCase();
 
 const toStringList = (value) => {
   if (value === null || value === undefined) return [];
@@ -5658,7 +5764,9 @@ const toPlainText = (value) => {
       .join("\n");
   }
   if (typeof value === "object") {
-    return String(value.text || value.content || value.description || "").trim();
+    return String(
+      value.text || value.content || value.description || "",
+    ).trim();
   }
   return String(value).trim();
 };
@@ -5667,7 +5775,9 @@ const toExperienceYears = (value) => {
   if (value === null || value === undefined || value === "") return null;
 
   const number =
-    typeof value === "number" ? value : Number(String(value).match(/\d+(\.\d+)?/)?.[0]);
+    typeof value === "number"
+      ? value
+      : Number(String(value).match(/\d+(\.\d+)?/)?.[0]);
 
   return Number.isFinite(number) && number >= 0 ? number : null;
 };
@@ -5790,7 +5900,9 @@ const buildDoctorAvailabilityMap = async (doctorDocs = []) => {
 };
 
 const serializePublicDoctor = (doc, reviewStats, availability) => {
-  const verificationStatus = normalizeVerificationStatus(doc.verificationStatus);
+  const verificationStatus = normalizeVerificationStatus(
+    doc.verificationStatus,
+  );
 
   return {
     id: String(doc._id),
@@ -5956,7 +6068,9 @@ app.get(["/api/doctors/public", "/doctors/public"], async (req, res) => {
 // (empty when the specialist has not filled it in yet).
 
 const serializePublicDoctorDetail = (doc, reviewDocs = []) => {
-  const verificationStatus = normalizeVerificationStatus(doc.verificationStatus);
+  const verificationStatus = normalizeVerificationStatus(
+    doc.verificationStatus,
+  );
   const department = doc.department || "";
   const specialtyTitle = doc.specialtyTitle || "";
   const reviewSummary = summarizeReviews(reviewDocs);
@@ -5988,9 +6102,7 @@ const serializePublicDoctorDetail = (doc, reviewDocs = []) => {
     ),
     languages: toStringList(doc.languages ?? doc.spokenLanguages),
     biography: toPlainText(doc.biography ?? doc.bio ?? doc.about),
-    clinicalExpertise: toStringList(
-      doc.clinicalExpertise ?? doc.expertise,
-    ),
+    clinicalExpertise: toStringList(doc.clinicalExpertise ?? doc.expertise),
     areasOfSpecialization: toStringList(
       doc.areasOfSpecialization ??
         doc.specializations ??
@@ -6050,7 +6162,9 @@ app.get(
         .toArray();
       const publicSlots = slots
         .map((slot) => {
-          const statusRaw = String(slot.status ?? "").trim().toLowerCase();
+          const statusRaw = String(slot.status ?? "")
+            .trim()
+            .toLowerCase();
           const expired = isSlotExpired(slot, now);
           const status =
             statusRaw === "booked"
@@ -6161,99 +6275,94 @@ const serializeFeaturedDoctor = (doc, reviewStats) => ({
   ),
 });
 
-app.get(
-  ["/api/featured-doctors", "/featured-doctors"],
-  async (req, res) => {
-    try {
-      // Same eligibility filter as the public directory / departments count:
-      // active (non-suspended) doctors whose verification is approved.
-      const doctors = await userCollection
-        .find({
-          $and: [
-            { role: { $regex: /^\s*doctor\s*$/i } },
-            {
-              verificationStatus: {
-                $regex: /^\s*(approved|verified|active)\s*$/i,
-              },
+app.get(["/api/featured-doctors", "/featured-doctors"], async (req, res) => {
+  try {
+    // Same eligibility filter as the public directory / departments count:
+    // active (non-suspended) doctors whose verification is approved.
+    const doctors = await userCollection
+      .find({
+        $and: [
+          { role: { $regex: /^\s*doctor\s*$/i } },
+          {
+            verificationStatus: {
+              $regex: /^\s*(approved|verified|active)\s*$/i,
             },
-            {
-              $expr: {
-                $ne: [
-                  { $toLower: { $ifNull: ["$accountStatus", "active"] } },
-                  "suspended",
-                ],
-              },
-            },
-          ],
-        })
-        .project({
-          name: 1,
-          image: 1,
-          department: 1,
-          specialtyTitle: 1,
-          clinic: 1,
-          hospitalAffiliation: 1,
-          hospital: 1,
-          city: 1,
-          consultationFee: 1,
-          verificationStatus: 1,
-          verifiedSpecialist: 1,
-          experienceYears: 1,
-          yearsOfExperience: 1,
-          experience: 1,
-        })
-        .toArray();
-
-      const reviewStatsMap = await buildDoctorReviewStats(
-        doctors.map((doc) => String(doc._id)),
-      );
-
-      const featured = doctors
-        .map((doc) => ({
-          doc,
-          // `rating` stays null when a doctor has no valid patient rating.
-          stats: reviewStatsMap.get(mapKey(doc._id)) ?? {
-            rating: null,
-            reviewCount: 0,
           },
-        }))
-        .sort((a, b) => {
-          const aRated = a.stats.rating !== null;
-          const bRated = b.stats.rating !== null;
+          {
+            $expr: {
+              $ne: [
+                { $toLower: { $ifNull: ["$accountStatus", "active"] } },
+                "suspended",
+              ],
+            },
+          },
+        ],
+      })
+      .project({
+        name: 1,
+        image: 1,
+        department: 1,
+        specialtyTitle: 1,
+        clinic: 1,
+        hospitalAffiliation: 1,
+        hospital: 1,
+        city: 1,
+        consultationFee: 1,
+        verificationStatus: 1,
+        verifiedSpecialist: 1,
+        experienceYears: 1,
+        yearsOfExperience: 1,
+        experience: 1,
+      })
+      .toArray();
 
-          if (aRated && bRated) {
-            return (
-              b.stats.rating - a.stats.rating ||
-              b.stats.reviewCount - a.stats.reviewCount
-            );
-          }
+    const reviewStatsMap = await buildDoctorReviewStats(
+      doctors.map((doc) => String(doc._id)),
+    );
 
-          if (aRated !== bRated) return aRated ? -1 : 1;
-
-          return String(a.doc.name || "").localeCompare(
-            String(b.doc.name || ""),
-          );
-        })
-        .slice(0, FEATURED_DOCTOR_LIMIT)
-        .map(({ doc, stats }) => serializeFeaturedDoctor(doc, stats));
-
-      res.status(200).json({
-        success: true,
-        message: "Featured doctors retrieved successfully",
-        data: {
-          doctors: featured,
+    const featured = doctors
+      .map((doc) => ({
+        doc,
+        // `rating` stays null when a doctor has no valid patient rating.
+        stats: reviewStatsMap.get(mapKey(doc._id)) ?? {
+          rating: null,
+          reviewCount: 0,
         },
-      });
-    } catch (error) {
-      console.error("Get featured doctors error:", error);
+      }))
+      .sort((a, b) => {
+        const aRated = a.stats.rating !== null;
+        const bRated = b.stats.rating !== null;
 
-      res.status(500).json({
-        success: false,
-        message: "Failed to retrieve featured doctors",
-      });
-    }
-  },
-);
+        if (aRated && bRated) {
+          return (
+            b.stats.rating - a.stats.rating ||
+            b.stats.reviewCount - a.stats.reviewCount
+          );
+        }
+
+        if (aRated !== bRated) return aRated ? -1 : 1;
+
+        return String(a.doc.name || "").localeCompare(String(b.doc.name || ""));
+      })
+      .slice(0, FEATURED_DOCTOR_LIMIT)
+      .map(({ doc, stats }) => serializeFeaturedDoctor(doc, stats));
+
+    res.status(200).json({
+      success: true,
+      message: "Featured doctors retrieved successfully",
+      data: {
+        doctors: featured,
+      },
+    });
+  } catch (error) {
+    console.error("Get featured doctors error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Failed to retrieve featured doctors",
+    });
+  }
+});
 
 // ======================================
 // PUBLIC PLATFORM STATS
@@ -6364,7 +6473,9 @@ app.get(["/api/public/stats", "/public/stats"], async (req, res) => {
       0,
     );
     const completedConsultations = appointmentStatusRows
-      .filter((row) => ["completed", "complete"].includes(String(row._id || "")))
+      .filter((row) =>
+        ["completed", "complete"].includes(String(row._id || "")),
+      )
       .reduce((total, row) => total + row.count, 0);
     const activeBookings = await appointmentsCollection.countDocuments({
       bookingActive: true,
@@ -6523,7 +6634,11 @@ app.get(["/api/departments", "/departments"], async (req, res) => {
 // ADMIN ROUTES
 // ======================================
 
-app.get(["/api/admin/overview", "/admin/overview"], verifyAdmin, getAdminOverview);
+app.get(
+  ["/api/admin/overview", "/admin/overview"],
+  verifyAdmin,
+  getAdminOverview,
+);
 
 app.get(["/api/admin/doctors", "/admin/doctors"], verifyAdmin, getAdminDoctors);
 
@@ -6552,10 +6667,7 @@ app.patch(
 );
 
 app.patch(
-  [
-    "/api/admin/doctors/:id/verification",
-    "/admin/doctors/:id/verification",
-  ],
+  ["/api/admin/doctors/:id/verification", "/admin/doctors/:id/verification"],
   verifyAdmin,
   updateDoctorVerificationBadge,
 );
@@ -6601,7 +6713,9 @@ const PROFILE_BIO_MAX = 500;
 const PROFILE_IMAGE_MAX = 2048;
 
 const normalizeProfileRole = (value) => {
-  const role = String(value || "").trim().toLowerCase();
+  const role = String(value || "")
+    .trim()
+    .toLowerCase();
 
   return ["admin", "doctor", "patient"].includes(role) ? role : "patient";
 };
@@ -6758,7 +6872,8 @@ const updateMyProfile = async (req, res) => {
           ) {
             return res.status(400).json({
               success: false,
-              message: "Enter a valid image URL starting with http:// or https://",
+              message:
+                "Enter a valid image URL starting with http:// or https://",
             });
           }
 
@@ -6868,11 +6983,7 @@ const updateMyProfile = async (req, res) => {
   }
 };
 
-app.get(
-  ["/api/profile", "/profile"],
-  verifyAuthenticatedUser,
-  getMyProfile,
-);
+app.get(["/api/profile", "/profile"], verifyAuthenticatedUser, getMyProfile);
 
 app.patch(
   ["/api/profile", "/profile"],
@@ -6889,15 +7000,7 @@ app.patch(
 
 const DOCTOR_DASHBOARD_UPCOMING_LIMIT = 6;
 const DOCTOR_DASHBOARD_REVIEW_LIMIT = 5;
-const DASHBOARD_WEEKDAYS = [
-  "Mon",
-  "Tue",
-  "Wed",
-  "Thu",
-  "Fri",
-  "Sat",
-  "Sun",
-];
+const DASHBOARD_WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
 /** Adds calendar days to a `YYYY-MM-DD` string without timezone drift. */
 const addDaysToDateString = (dateString, days) => {
@@ -6923,7 +7026,9 @@ const getPercentChange = (current, previous) => {
 
 const normalizeTransactionStatus = (transaction) =>
   normalizePaymentStatus(
-    transaction?.paymentStatus ?? transaction?.status ?? transaction?.transactionStatus,
+    transaction?.paymentStatus ??
+      transaction?.status ??
+      transaction?.transactionStatus,
   );
 
 const getTransactionDateValue = (transaction) =>
@@ -6936,7 +7041,10 @@ const getTransactionDateValue = (transaction) =>
   );
 
 const getTransactionAmountValue = (transaction, fallback = 0) =>
-  toNumber(transaction?.amount ?? transaction?.fee ?? transaction?.total ?? fallback, fallback);
+  toNumber(
+    transaction?.amount ?? transaction?.fee ?? transaction?.total ?? fallback,
+    fallback,
+  );
 
 /**
  * Maps patient ObjectId strings and emails to their current name/image so
@@ -7092,12 +7200,10 @@ const getDoctorDashboard = async (req, res) => {
       return {
         id: appointment.id,
         patientId: appointment.patientId,
-        patientName:
-          appointment.patientName || patient?.name || "Patient",
+        patientName: appointment.patientName || patient?.name || "Patient",
         patientEmail:
           source.patientEmail || source.email || patient?.email || "",
-        patientImage:
-          source.patientImage || patient?.image || null,
+        patientImage: source.patientImage || patient?.image || null,
         date: appointment.date,
         startTime: appointment.startTime,
         endTime: appointment.endTime,
@@ -7107,10 +7213,7 @@ const getDoctorDashboard = async (req, res) => {
         status: appointment.status,
         paymentStatus,
         reason: String(
-          source.primarySymptoms ??
-            source.symptoms ??
-            source.reason ??
-            "",
+          source.primarySymptoms ?? source.symptoms ?? source.reason ?? "",
         ).trim(),
         createdAt: appointment.createdAt,
       };
@@ -7128,13 +7231,10 @@ const getDoctorDashboard = async (req, res) => {
     ).length;
     const remainingToday = todaysActive.filter(
       (appointment) =>
-        appointment.status === "pending" ||
-        appointment.status === "confirmed",
+        appointment.status === "pending" || appointment.status === "confirmed",
     );
     const nextAppointment =
-      remainingToday.find(
-        (appointment) => appointment.startTime >= now.time,
-      ) ||
+      remainingToday.find((appointment) => appointment.startTime >= now.time) ||
       remainingToday[0] ||
       null;
 
@@ -7177,10 +7277,7 @@ const getDoctorDashboard = async (req, res) => {
     );
 
     // ---- Weekly earnings (successfully paid transactions only) ----
-    const weekStart = addDaysToDateString(
-      today,
-      -getMondayIndex(today),
-    );
+    const weekStart = addDaysToDateString(today, -getMondayIndex(today));
     const weekEnd = addDaysToDateString(weekStart, 6);
     const previousWeekStart = addDaysToDateString(weekStart, -7);
     const previousWeekEnd = addDaysToDateString(weekStart, -1);
@@ -7203,7 +7300,9 @@ const getDoctorDashboard = async (req, res) => {
         weeklyTotal += amount;
 
         if (transaction.currency) {
-          weeklyCurrencies.add(String(transaction.currency).trim().toUpperCase());
+          weeklyCurrencies.add(
+            String(transaction.currency).trim().toUpperCase(),
+          );
         }
       } else if (date >= previousWeekStart && date <= previousWeekEnd) {
         previousWeekTotal += amount;
@@ -7355,8 +7454,10 @@ const getDoctorDashboard = async (req, res) => {
           paymentStatus: appointment.paymentStatus,
         })),
         weeklyEarnings,
-        upcomingAppointments:
-          upcomingAppointments.slice(0, DOCTOR_DASHBOARD_UPCOMING_LIMIT),
+        upcomingAppointments: upcomingAppointments.slice(
+          0,
+          DOCTOR_DASHBOARD_UPCOMING_LIMIT,
+        ),
         upcomingTotal: upcomingAppointments.length,
         recentReviews,
       },
