@@ -5952,16 +5952,123 @@ const isDoctorApprovedForBooking = (doc) =>
 //
 // Read-only listing used by the public website. Only active accounts whose
 // verification is approved are ever returned; pending, rejected and suspended
-// accounts are excluded. `search` matches doctor name, department, specialty
-// title, clinic and city case-insensitively, and `city` narrows the listing to
-// a location. The `verifiedOnly` query flag is still accepted for backwards
-// compatibility, but verification is always enforced.
+// accounts are excluded.
+//
+// Supported query parameters (all optional, combined as a compound filter):
+//   search      doctor name, department, specialty title, clinic or city
+//   department  exact department name (case-insensitive)
+//   location    city / location (alias: `city`, matches city or clinic)
+//   minFee      minimum numeric consultation fee
+//   maxFee      maximum numeric consultation fee
+//   sort        `default` (name A-Z) or `rating` (Top Rated, average review
+//               rating descending with unrated doctors last)
+//   page        1-based page number (default 1)
+//   limit       page size, 1-50 (default 50, so existing callers that do not
+//               paginate keep receiving the full listing)
+//
+// Invalid values are ignored rather than failing the request. Pagination is
+// done in MongoDB with `$skip` / `$limit` after all filters are applied, and
+// `pagination` metadata (total, totalPages, ...) is returned with the page.
+
+const DEFAULT_PUBLIC_DOCTORS_LIMIT = 50;
+const MAX_PUBLIC_DOCTORS_LIMIT = 50;
+
+const parseNonNegativeNumber = (value) => {
+  if (value === undefined || value === null) return null;
+
+  const raw = String(value).trim();
+
+  if (!raw || !/^\d+(\.\d+)?$/.test(raw)) return null;
+
+  const number = Number(raw);
+
+  return Number.isFinite(number) && number >= 0 ? number : null;
+};
+
+const parsePositiveInteger = (value, fallback) => {
+  if (value === undefined || value === null) return fallback;
+
+  const raw = String(value).trim();
+
+  if (!/^\d+$/.test(raw)) return fallback;
+
+  const number = Number.parseInt(raw, 10);
+
+  return Number.isSafeInteger(number) && number >= 1 ? number : fallback;
+};
+
+// Consultation fees are stored as strings on doctor profiles (for example
+// "500" or "৳1,000"). Strip separators/currency symbols and convert to a
+// number so MongoDB can compare fees numerically; unparseable fees become
+// null and are excluded whenever a fee filter is active.
+const publicDoctorFeeTextExpression = {
+  $trim: {
+    input: { $toString: { $ifNull: ["$consultationFee", ""] } },
+  },
+};
+
+const stripFeeCharacters = (input, characters) =>
+  characters.reduce(
+    (expression, character) => ({
+      $replaceAll: {
+        input: expression,
+        find: character,
+        replacement: "",
+      },
+    }),
+    input,
+  );
+
+const publicDoctorFeeExpression = {
+  $convert: {
+    input: stripFeeCharacters(publicDoctorFeeTextExpression, [
+      ",",
+      " ",
+      "৳",
+      "Tk",
+      "tk",
+      "BDT",
+      "bdt",
+    ]),
+    to: "double",
+    onError: null,
+    onNull: null,
+  },
+};
+
+// Valid review ratings are 1-5 (matching `getReviewRating`); anything else is
+// ignored so malformed review documents cannot skew the Top Rated ordering.
+const publicReviewRatingValueExpression = {
+  $convert: {
+    input: {
+      $ifNull: ["$rating", { $ifNull: ["$stars", "$score"] }],
+    },
+    to: "double",
+    onError: null,
+    onNull: null,
+  },
+};
 
 app.get(["/api/doctors/public", "/doctors/public"], async (req, res) => {
   try {
     const search = String(req.query.search || "").trim();
-    const city = String(req.query.city || "").trim();
+    const location = String(req.query.location || req.query.city || "").trim();
     const department = String(req.query.department || "").trim();
+    const minFee = parseNonNegativeNumber(req.query.minFee);
+    const maxFee = parseNonNegativeNumber(req.query.maxFee);
+    const sort = String(req.query.sort || "")
+      .trim()
+      .toLowerCase();
+    const topRated = ["rating", "top-rated", "toprated", "top_rated"].includes(
+      sort,
+    );
+    const page = parsePositiveInteger(req.query.page, 1);
+    const requestedLimit = parsePositiveInteger(
+      req.query.limit,
+      DEFAULT_PUBLIC_DOCTORS_LIMIT,
+    );
+    const limit = Math.min(requestedLimit, MAX_PUBLIC_DOCTORS_LIMIT);
+
     const conditions = [
       { role: { $regex: /^\s*doctor\s*$/i } },
       {
@@ -5991,11 +6098,11 @@ app.get(["/api/doctors/public", "/doctors/public"], async (req, res) => {
       });
     }
 
-    if (city) {
-      const cityPattern = { $regex: escapeRegex(city), $options: "i" };
+    if (location) {
+      const locationPattern = { $regex: escapeRegex(location), $options: "i" };
 
       conditions.push({
-        $or: [{ city: cityPattern }, { clinic: cityPattern }],
+        $or: [{ city: locationPattern }, { clinic: locationPattern }],
       });
     }
 
@@ -6007,22 +6114,124 @@ app.get(["/api/doctors/public", "/doctors/public"], async (req, res) => {
       });
     }
 
-    const doctors = await userCollection
-      .find({ $and: conditions })
-      .project({
-        name: 1,
-        image: 1,
-        department: 1,
-        specialtyTitle: 1,
-        clinic: 1,
-        city: 1,
-        consultationFee: 1,
-        verificationStatus: 1,
-        verifiedSpecialist: 1,
-      })
-      .sort({ name: 1 })
-      .limit(50)
-      .toArray();
+    const pipeline = [{ $match: { $and: conditions } }];
+
+    if (minFee !== null || maxFee !== null) {
+      const feeRange = {};
+
+      if (minFee !== null) feeRange.$gte = minFee;
+      if (maxFee !== null) feeRange.$lte = maxFee;
+
+      pipeline.push(
+        { $addFields: { publicFee: publicDoctorFeeExpression } },
+        { $match: { publicFee: feeRange } },
+      );
+    }
+
+    if (topRated) {
+      pipeline.push(
+        {
+          $lookup: {
+            from: "reviews",
+            let: {
+              doctorObjectId: "$_id",
+              doctorIdString: { $toString: "$_id" },
+            },
+            pipeline: [
+              {
+                $match: {
+                  $expr: {
+                    $or: [
+                      { $eq: ["$doctorId", "$$doctorObjectId"] },
+                      { $eq: ["$doctorId", "$$doctorIdString"] },
+                      {
+                        $eq: [
+                          { $toString: "$doctorId" },
+                          "$$doctorIdString",
+                        ],
+                      },
+                    ],
+                  },
+                },
+              },
+              {
+                $project: {
+                  _id: 0,
+                  ratingValue: publicReviewRatingValueExpression,
+                },
+              },
+            ],
+            as: "publicRatingDocs",
+          },
+        },
+        {
+          $addFields: {
+            publicReviewCount: { $size: "$publicRatingDocs" },
+            publicAverageRating: {
+              $avg: {
+                $map: {
+                  input: {
+                    $filter: {
+                      input: "$publicRatingDocs",
+                      as: "review",
+                      cond: {
+                        $and: [
+                          { $ne: ["$$review.ratingValue", null] },
+                          { $gt: ["$$review.ratingValue", 0] },
+                          { $lte: ["$$review.ratingValue", 5] },
+                        ],
+                      },
+                    },
+                  },
+                  as: "validReview",
+                  in: "$$validReview.ratingValue",
+                },
+              },
+            },
+          },
+        },
+      );
+    }
+
+    const sortStage = topRated
+      ? {
+          $sort: {
+            publicAverageRating: -1,
+            publicReviewCount: -1,
+            name: 1,
+            _id: 1,
+          },
+        }
+      : { $sort: { name: 1, _id: 1 } };
+
+    pipeline.push({
+      $facet: {
+        metadata: [{ $count: "total" }],
+        doctors: [
+          sortStage,
+          { $skip: (page - 1) * limit },
+          { $limit: limit },
+          {
+            $project: {
+              name: 1,
+              image: 1,
+              department: 1,
+              specialtyTitle: 1,
+              clinic: 1,
+              city: 1,
+              consultationFee: 1,
+              verificationStatus: 1,
+              verifiedSpecialist: 1,
+            },
+          },
+        ],
+      },
+    });
+
+    const [result] = await userCollection.aggregate(pipeline).toArray();
+    const total = result?.metadata?.[0]?.total ?? 0;
+    const doctors = result?.doctors ?? [];
+    const totalPages = total > 0 ? Math.ceil(total / limit) : 0;
 
     const [reviewStatsMap, availabilityMap] = await Promise.all([
       buildDoctorReviewStats(doctors.map((doc) => String(doc._id))),
@@ -6045,6 +6254,14 @@ app.get(["/api/doctors/public", "/doctors/public"], async (req, res) => {
       message: "Doctors retrieved successfully",
       data: {
         doctors: doctors.map(serializeCard),
+        pagination: {
+          page,
+          limit,
+          total,
+          totalPages,
+          hasNextPage: page < totalPages,
+          hasPreviousPage: page > 1,
+        },
       },
     });
   } catch (error) {
@@ -6540,7 +6757,8 @@ app.get(["/api/public/stats", "/public/stats"], async (req, res) => {
 // collection and only include active doctor accounts whose `verificationStatus`
 // is approved/verified; pending, rejected and suspended accounts are excluded.
 // Every department is returned (including zero-doctor departments) so the
-// website can render accurate empty states.
+// website can render accurate empty states. `cities` lists the distinct cities
+// of verified doctors for the Find Specialists location filter.
 
 const PUBLIC_DEPARTMENTS = [
   "Cardiology",
@@ -6564,37 +6782,65 @@ const toDepartmentSlug = (name) =>
 
 app.get(["/api/departments", "/departments"], async (req, res) => {
   try {
-    const rows = await userCollection
-      .aggregate([
-        {
-          $match: {
-            role: { $regex: /^\s*doctor\s*$/i },
-            verificationStatus: { $regex: /^\s*(approved|verified)\s*$/i },
-            $expr: {
-              $ne: [
-                { $toLower: { $ifNull: ["$accountStatus", "active"] } },
-                "suspended",
-              ],
+    const verifiedDoctorMatch = {
+      role: { $regex: /^\s*doctor\s*$/i },
+      verificationStatus: { $regex: /^\s*(approved|verified)\s*$/i },
+      $expr: {
+        $ne: [
+          { $toLower: { $ifNull: ["$accountStatus", "active"] } },
+          "suspended",
+        ],
+      },
+    };
+
+    const [rows, cityRows] = await Promise.all([
+      userCollection
+        .aggregate([
+          { $match: verifiedDoctorMatch },
+          {
+            $project: {
+              department: {
+                $trim: { input: { $ifNull: ["$department", ""] } },
+              },
             },
           },
-        },
-        {
-          $project: {
-            department: {
-              $trim: { input: { $ifNull: ["$department", ""] } },
+          { $match: { department: { $ne: "" } } },
+          {
+            $group: {
+              _id: { $toLower: "$department" },
+              verifiedDoctors: { $sum: 1 },
+              department: { $first: "$department" },
             },
           },
-        },
-        { $match: { department: { $ne: "" } } },
-        {
-          $group: {
-            _id: { $toLower: "$department" },
-            verifiedDoctors: { $sum: 1 },
-            department: { $first: "$department" },
+        ])
+        .toArray(),
+      // Distinct cities of verified doctors, used by the searchable location
+      // filter on the Find Specialists page.
+      userCollection
+        .aggregate([
+          { $match: verifiedDoctorMatch },
+          {
+            $project: {
+              city: {
+                $trim: {
+                  input: { $toString: { $ifNull: ["$city", ""] } },
+                },
+              },
+            },
           },
-        },
-      ])
-      .toArray();
+          { $match: { city: { $ne: "" } } },
+          {
+            $group: {
+              _id: { $toLower: "$city" },
+              city: { $first: "$city" },
+            },
+          },
+          { $sort: { city: 1 } },
+        ])
+        .toArray(),
+    ]);
+
+    const cities = cityRows.map((row) => row.city).filter(Boolean);
 
     const countsByDepartment = new Map(
       rows.map((row) => [
@@ -6635,6 +6881,7 @@ app.get(["/api/departments", "/departments"], async (req, res) => {
           (total, department) => total + department.verifiedDoctors,
           0,
         ),
+        cities,
       },
     });
   } catch (error) {
