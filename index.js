@@ -6388,8 +6388,22 @@ app.get(["/api/public/stats", "/public/stats"], async (req, res) => {
       },
     };
 
+    // Registered patients are real `role: patient` accounts in the `user`
+    // collection. Suspended accounts are excluded, matching the active-account
+    // rule used for verified doctors above.
+    const registeredPatientMatch = {
+      role: { $regex: /^\s*patient\s*$/i },
+      $expr: {
+        $ne: [
+          { $toLower: { $ifNull: ["$accountStatus", "active"] } },
+          "suspended",
+        ],
+      },
+    };
+
     const [
       doctorDepartmentRows,
+      registeredPatients,
       reviewDocs,
       appointmentStatusRows,
       doubleBookedRows,
@@ -6412,6 +6426,7 @@ app.get(["/api/public/stats", "/public/stats"], async (req, res) => {
           },
         ])
         .toArray(),
+      userCollection.countDocuments(registeredPatientMatch),
       reviewsCollection
         .find({})
         .project({ rating: 1, stars: 1, score: 1 })
@@ -6491,9 +6506,11 @@ app.get(["/api/public/stats", "/public/stats"], async (req, res) => {
       data: {
         stats: {
           verifiedDoctors,
+          registeredPatients,
           departments,
           totalAppointments,
           completedConsultations,
+          completedAppointments: completedConsultations,
           averageRating,
           reviewCount: reviewDocs.length,
           satisfactionRate,
