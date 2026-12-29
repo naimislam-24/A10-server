@@ -34,7 +34,7 @@ const app = express();
 
 app.use(
   cors({
-    origin: process.env.CLIENT_URL || "http://localhost:3000",
+    origin: process.env.CLIENT_URL || `${process.env.CLIENT_URL}`,
     credentials: true,
   }),
 );
@@ -145,8 +145,32 @@ const ensureBookingIndexes = async () => {
 // if two requests race past the API-level duplicate check. Documents without
 // an `appointmentId` (legacy/seeded review shapes) are excluded from the index
 // so they can never block a legitimate review.
+// Existing duplicates are reported (never deleted) before creating the index.
 const ensureReviewIndexes = async () => {
   try {
+    const duplicates = await reviewsCollection
+      .aggregate([
+        { $match: { appointmentId: { $exists: true, $ne: null } } },
+        {
+          $group: {
+            _id: { $toLower: { $toString: "$appointmentId" } },
+            reviewIds: { $push: { $toString: "$_id" } },
+            count: { $sum: 1 },
+          },
+        },
+        { $match: { count: { $gt: 1 } } },
+      ])
+      .toArray();
+
+    if (duplicates.length) {
+      console.warn(
+        "Existing duplicate reviews found; unique_review_per_appointment index was NOT created (no data deleted):",
+        JSON.stringify(duplicates),
+      );
+      await reviewsCollection.createIndex({ patientId: 1, createdAt: -1 });
+      return;
+    }
+
     await Promise.all([
       reviewsCollection.createIndex(
         { appointmentId: 1 },
@@ -4034,7 +4058,10 @@ const getReviewEligibility = async (req, res) => {
 };
 
 app.get(
-  ["/api/reviews/eligibility/:appointmentId", "/reviews/eligibility/:appointmentId"],
+  [
+    "/api/reviews/eligibility/:appointmentId",
+    "/reviews/eligibility/:appointmentId",
+  ],
   verifyPatient,
   getReviewEligibility,
 );
@@ -4061,6 +4088,7 @@ const getDoctorReviewsRoute = async (req, res) => {
       userCollection.findOne({ _id: { $in: doctorVariants } }),
       buildDoctorReviewStats([doctorId]),
     ]);
+    const reviewerNames = await buildReviewerNameMap(reviewDocs);
 
     res.status(200).json({
       success: true,
@@ -4069,7 +4097,7 @@ const getDoctorReviewsRoute = async (req, res) => {
         doctorId,
         doctorName: doctorDoc?.name || "",
         reviews: reviewDocs
-          .map(serializePublicReview)
+          .map((doc) => serializePublicReview(doc, reviewerNames))
           .filter((review) => review.rating !== null),
         stats: statsMap.get(mapKey(doctorDoc?._id ?? doctorId)) ?? {
           rating: null,
@@ -4170,6 +4198,9 @@ const createReview = async (req, res) => {
       });
     }
 
+    // Doctor identity (including profile image URL) is always derived from the
+    // trusted `user` collection. The patient comes from the appointment and the
+    // verified JWT; no patient email or client-supplied doctor data is stored.
     const doctorDoc = appointment.doctorId
       ? await userCollection.findOne({
           _id: { $in: objectIdVariants(appointment.doctorId) },
@@ -4180,17 +4211,14 @@ const createReview = async (req, res) => {
 
     const reviewDoc = {
       appointmentId: appointment._id,
-      doctorId: appointment.doctorId ?? null,
       patientId: appointment.patientId ?? req.patient.patientId,
-      patientName: req.patient.name || "Patient",
-      patientEmail: req.patient.email || "",
+      doctorId: appointment.doctorId ?? null,
+      doctorEmail: doctorDoc?.email || "",
       doctorName: doctorDoc?.name || "",
+      doctorImage: doctorDoc?.image || "",
       rating,
       comment,
-      date: appointment.date || "",
-      mode: appointment.mode || "",
       createdAt: now,
-      reviewedAt: now,
       updatedAt: now,
     };
 
@@ -4215,12 +4243,11 @@ const createReview = async (req, res) => {
     const statsMap = await buildDoctorReviewStats(
       appointment.doctorId ? [appointment.doctorId] : [],
     );
-    const stats =
-      (appointment.doctorId &&
-        statsMap.get(mapKey(appointment.doctorId))) || {
-        rating: null,
-        reviewCount: 0,
-      };
+    const stats = (appointment.doctorId &&
+      statsMap.get(mapKey(appointment.doctorId))) || {
+      rating: null,
+      reviewCount: 0,
+    };
 
     res.status(201).json({
       success: true,
@@ -4246,6 +4273,200 @@ const createReview = async (req, res) => {
 };
 
 app.post(["/api/reviews", "/reviews"], verifyPatient, createReview);
+
+/**
+ * GET /api/reviews/stats/:doctorId — public aggregation of a doctor's live
+ * average rating and total valid review count.
+ */
+app.get(
+  ["/api/reviews/stats/:doctorId", "/reviews/stats/:doctorId"],
+  async (req, res) => {
+    try {
+      const doctorId = String(req.params?.doctorId ?? "").trim();
+
+      if (!isObjectIdString(doctorId)) {
+        return res
+          .status(400)
+          .json({ success: false, message: "Invalid doctor ID" });
+      }
+
+      const statsMap = await buildDoctorReviewStats([doctorId]);
+
+      res.status(200).json({
+        success: true,
+        message: "Doctor rating statistics loaded",
+        data: {
+          doctorId,
+          ...(statsMap.get(mapKey(doctorId)) ?? {
+            rating: null,
+            reviewCount: 0,
+          }),
+        },
+      });
+    } catch (error) {
+      console.error("Doctor review stats error:", error);
+
+      res.status(500).json({
+        success: false,
+        message: "Could not load doctor rating statistics",
+      });
+    }
+  },
+);
+
+/**
+ * GET /api/reviews/recent — public recent reviews with doctor profile details
+ * resolved from the trusted `user` collection (patientEmail is never exposed).
+ */
+app.get(["/api/reviews/recent", "/reviews/recent"], async (req, res) => {
+  try {
+    const limit = Math.min(parsePositiveInteger(req.query.limit, 10), 50);
+    const reviewDocs = await reviewsCollection
+      .find({})
+      .sort({ createdAt: -1 })
+      .limit(limit)
+      .toArray();
+    const reviewerNames = await buildReviewerNameMap(reviewDocs);
+
+    const doctorVariants = [
+      ...new Map(
+        reviewDocs
+          .filter((doc) => doc.doctorId !== null && doc.doctorId !== undefined)
+          .flatMap((doc) => objectIdVariants(doc.doctorId))
+          .map((variant) => [mapKey(variant), variant]),
+      ).values(),
+    ];
+    const doctorDocs = doctorVariants.length
+      ? await userCollection
+          .find({ _id: { $in: doctorVariants } })
+          .project({ name: 1, image: 1, department: 1, specialtyTitle: 1 })
+          .toArray()
+      : [];
+    const doctorMap = new Map(doctorDocs.map((doc) => [mapKey(doc._id), doc]));
+
+    const reviews = reviewDocs
+      .filter((doc) => getReviewRating(doc) !== null)
+      .map((doc) => {
+        const doctor = doctorMap.get(mapKey(doc.doctorId));
+
+        return {
+          ...serializePublicReview(doc, reviewerNames),
+          doctorId: doc.doctorId ? String(doc.doctorId) : null,
+          doctorName: doctor?.name || doc.doctorName || "",
+          doctorImage: doctor?.image || doc.doctorImage || "",
+          specialty: doctor?.department || doctor?.specialtyTitle || "",
+        };
+      });
+
+    res.status(200).json({
+      success: true,
+      message: "Recent reviews loaded",
+      data: { reviews },
+    });
+  } catch (error) {
+    console.error("Recent reviews error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Could not load recent reviews",
+    });
+  }
+});
+
+/**
+ * GET /api/reviews/top-rated — dynamic Top 6 Rated Doctors aggregation.
+ * Groups valid (1-5) reviews by doctor, sorts by the unrounded average rating
+ * descending with total review count as the tie-breaker, joins the real doctor
+ * profiles, and returns at most six doctors with at least one valid review.
+ */
+const TOP_RATED_DOCTORS_LIMIT = 6;
+
+app.get(["/api/reviews/top-rated", "/reviews/top-rated"], async (_req, res) => {
+  try {
+    const rows = await reviewsCollection
+      .aggregate([
+        { $match: { doctorId: { $exists: true, $ne: null } } },
+        {
+          $project: {
+            doctorKey: { $toLower: { $toString: "$doctorId" } },
+            ratingValue: publicReviewRatingValueExpression,
+          },
+        },
+        { $match: { ratingValue: { $gte: 1, $lte: 5 } } },
+        {
+          $group: {
+            _id: "$doctorKey",
+            averageRating: { $avg: "$ratingValue" },
+            reviewCount: { $sum: 1 },
+          },
+        },
+        { $match: { reviewCount: { $gt: 0 } } },
+        { $sort: { averageRating: -1, reviewCount: -1, _id: 1 } },
+        { $limit: TOP_RATED_DOCTORS_LIMIT },
+        {
+          $lookup: {
+            from: "user",
+            let: { doctorKey: "$_id" },
+            pipeline: [
+              {
+                $match: {
+                  $expr: {
+                    $and: [
+                      {
+                        $eq: [
+                          { $toLower: { $toString: "$_id" } },
+                          "$$doctorKey",
+                        ],
+                      },
+                      {
+                        $eq: [
+                          { $toLower: { $ifNull: ["$role", ""] } },
+                          "doctor",
+                        ],
+                      },
+                      {
+                        $ne: [
+                          {
+                            $toLower: { $ifNull: ["$accountStatus", "active"] },
+                          },
+                          "suspended",
+                        ],
+                      },
+                    ],
+                  },
+                },
+              },
+              { $limit: 1 },
+            ],
+            as: "doctorDocs",
+          },
+        },
+        { $unwind: "$doctorDocs" },
+      ])
+      .toArray();
+
+    const doctors = rows.map((row) => ({
+      ...serializeFeaturedDoctor(row.doctorDocs, {
+        rating: Math.round(row.averageRating * 10) / 10,
+        reviewCount: row.reviewCount,
+      }),
+      averageRating: row.averageRating,
+    }));
+
+    res.status(200).json({
+      success: true,
+      message: "Top rated doctors loaded",
+      data: { doctors },
+    });
+  } catch (error) {
+    console.error("Top rated doctors error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Could not load top rated doctors",
+    });
+  }
+});
 
 // ----------------------------------------------
 // POST /api/payments/release — release the pending reservation of an unpaid
@@ -4449,11 +4670,9 @@ const handleStripeWebhook = async (req, res) => {
       error?.message || error,
     );
 
-    return res
-      .status(400)
-      .json({
-        error: `Webhook Error: ${error?.message || "invalid signature"}`,
-      });
+    return res.status(400).json({
+      error: `Webhook Error: ${error?.message || "invalid signature"}`,
+    });
   }
 
   try {
@@ -6271,7 +6490,13 @@ const buildDoctorReviewStats = async (doctorIds = []) => {
             $sum: { $cond: [validRatingCondition, 1, 0] },
           },
           ratingSum: {
-            $sum: { $cond: [validRatingCondition, publicReviewRatingValueExpression, 0] },
+            $sum: {
+              $cond: [
+                validRatingCondition,
+                publicReviewRatingValueExpression,
+                0,
+              ],
+            },
           },
         },
       },
@@ -6577,10 +6802,7 @@ app.get(["/api/doctors/public", "/doctors/public"], async (req, res) => {
                       { $eq: ["$doctorId", "$$doctorObjectId"] },
                       { $eq: ["$doctorId", "$$doctorIdString"] },
                       {
-                        $eq: [
-                          { $toString: "$doctorId" },
-                          "$$doctorIdString",
-                        ],
+                        $eq: [{ $toString: "$doctorId" }, "$$doctorIdString"],
                       },
                     ],
                   },
@@ -6598,23 +6820,28 @@ app.get(["/api/doctors/public", "/doctors/public"], async (req, res) => {
         },
         {
           $addFields: {
-            publicReviewCount: { $size: "$publicRatingDocs" },
+            publicValidRatings: {
+              $filter: {
+                input: "$publicRatingDocs",
+                as: "review",
+                cond: {
+                  $and: [
+                    { $ne: ["$$review.ratingValue", null] },
+                    { $gte: ["$$review.ratingValue", 1] },
+                    { $lte: ["$$review.ratingValue", 5] },
+                  ],
+                },
+              },
+            },
+          },
+        },
+        {
+          $addFields: {
+            publicReviewCount: { $size: "$publicValidRatings" },
             publicAverageRating: {
               $avg: {
                 $map: {
-                  input: {
-                    $filter: {
-                      input: "$publicRatingDocs",
-                      as: "review",
-                      cond: {
-                        $and: [
-                          { $ne: ["$$review.ratingValue", null] },
-                          { $gt: ["$$review.ratingValue", 0] },
-                          { $lte: ["$$review.ratingValue", 5] },
-                        ],
-                      },
-                    },
-                  },
+                  input: "$publicValidRatings",
                   as: "validReview",
                   in: "$$validReview.ratingValue",
                 },
@@ -6716,7 +6943,11 @@ app.get(["/api/doctors/public", "/doctors/public"], async (req, res) => {
 // and every optional field is read from the doctor's real profile document
 // (empty when the specialist has not filled it in yet).
 
-const serializePublicDoctorDetail = (doc, reviewDocs = [], reviewSummary = null) => {
+const serializePublicDoctorDetail = (
+  doc,
+  reviewDocs = [],
+  reviewSummary = null,
+) => {
   const verificationStatus = normalizeVerificationStatus(
     doc.verificationStatus,
   );
@@ -6768,16 +6999,47 @@ const serializePublicDoctorDetail = (doc, reviewDocs = [], reviewSummary = null)
   };
 };
 
-const serializePublicReview = (doc) => ({
+/** Resolves reviewer display names from the trusted `user` collection (no patient email is stored on reviews). */
+const buildReviewerNameMap = async (reviewDocs = []) => {
+  const variants = [
+    ...new Map(
+      reviewDocs
+        .flatMap((doc) =>
+          doc.patientId !== null && doc.patientId !== undefined
+            ? objectIdVariants(doc.patientId)
+            : [],
+        )
+        .map((variant) => [mapKey(variant), variant]),
+    ).values(),
+  ];
+
+  if (!variants.length) return new Map();
+
+  const users = await userCollection
+    .find({ _id: { $in: variants } })
+    .project({ name: 1 })
+    .toArray();
+
+  return new Map(
+    users.map((doc) => [
+      mapKey(doc._id),
+      String(doc.name || "").trim() || "Patient",
+    ]),
+  );
+};
+
+const serializePublicReview = (doc, reviewerNames = new Map()) => ({
   id: String(doc._id),
   reviewerName:
+    reviewerNames.get(mapKey(doc.patientId)) ||
     String(
       doc.patientName ||
         doc.reviewerName ||
         doc.authorName ||
         doc.name ||
         "Patient",
-    ).trim() || "Patient",
+    ).trim() ||
+    "Patient",
   rating: getReviewRating(doc),
   comment: getReviewComment(doc),
   createdAt: toIsoString(doc.createdAt ?? doc.date ?? doc.reviewedAt),
@@ -6883,9 +7145,10 @@ app.get(
         reviewDocs,
         statsMap.get(mapKey(doctor._id)) ?? { rating: null, reviewCount: 0 },
       );
+      const reviewerNames = await buildReviewerNameMap(reviewDocs);
       const reviews = reviewDocs
         .filter((doc) => getReviewComment(doc))
-        .map(serializePublicReview);
+        .map((doc) => serializePublicReview(doc, reviewerNames));
 
       res.status(200).json({
         success: true,
@@ -8239,3 +8502,5 @@ app.use((err, req, res, _next) => {
 app.listen(PORT, () => {
   console.log(`CareSync server listening on port ${PORT}`);
 });
+
+export default app;
