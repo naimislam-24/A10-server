@@ -139,9 +139,34 @@ const ensureBookingIndexes = async () => {
   }
 };
 
+// Reviews are written by patients only after a completed, paid consultation,
+// so the database itself enforces "one review per appointment": the partial
+// unique index below rejects a second document for the same appointment even
+// if two requests race past the API-level duplicate check. Documents without
+// an `appointmentId` (legacy/seeded review shapes) are excluded from the index
+// so they can never block a legitimate review.
+const ensureReviewIndexes = async () => {
+  try {
+    await Promise.all([
+      reviewsCollection.createIndex(
+        { appointmentId: 1 },
+        {
+          unique: true,
+          partialFilterExpression: { appointmentId: { $exists: true } },
+          name: "unique_review_per_appointment",
+        },
+      ),
+      reviewsCollection.createIndex({ patientId: 1, createdAt: -1 }),
+    ]);
+  } catch (error) {
+    console.warn("Could not ensure review indexes:", error?.message || error);
+  }
+};
+
 await ensurePatientDashboardIndexes();
 await ensureAdminIndexes();
 await ensureBookingIndexes();
+await ensureReviewIndexes();
 
 // ======================================
 // Better Auth JWT Verification
@@ -3846,6 +3871,382 @@ app.post(
   verifyCheckoutPayment,
 );
 
+// ======================================
+// PATIENT REVIEWS — rate a completed, paid consultation
+// ======================================
+//
+//   GET  /api/reviews/eligibility/:appointmentId  (patient) can this
+//                                                  appointment be reviewed?
+//   GET  /api/reviews/doctor/:doctorId            public doctor's reviews.
+//   POST /api/reviews                             (patient) submit a review.
+//
+// The reviewed doctor and the patient are always derived from the appointment
+// document in MongoDB — the request body is only trusted for `rating` and
+// `comment`. Ownership, Stripe settlement and the `Completed` status are all
+// re-checked server-side, and the partial unique index on `appointmentId`
+// (see `ensureReviewIndexes`) makes "one review per appointment" a database
+// guarantee even when two requests race.
+
+const REVIEW_MIN_COMMENT_LENGTH = 10;
+const REVIEW_MAX_COMMENT_LENGTH = 2000;
+
+/**
+ * Confirms that a settled Stripe payment record exists for this appointment.
+ * `settleCheckoutSession()` only marks a transaction paid after verifying the
+ * Checkout Session with Stripe, so the transaction record is the source of
+ * truth for "successful and verified Stripe payment".
+ */
+const hasVerifiedStripePayment = async (appointment) => {
+  const transaction = await transactionsCollection.findOne({
+    appointmentId: { $in: objectIdVariants(appointment._id) },
+    paymentStatus: { $in: PAID_TRANSACTION_STATUSES },
+    stripeSessionId: { $type: "string", $ne: "" },
+  });
+
+  if (!transaction) return false;
+
+  // If the appointment links a specific Checkout Session, the paid transaction
+  // must be that exact session — not an unrelated payment record.
+  if (appointment.stripeSessionId) {
+    return (
+      String(appointment.stripeSessionId) ===
+      String(transaction.stripeSessionId)
+    );
+  }
+
+  return true;
+};
+
+/**
+ * Server-side review gate. Returns the flags the UI needs plus whether the
+ * appointment may be reviewed right now, so one function drives both the
+ * eligibility endpoint and the write path.
+ */
+const evaluateReviewEligibility = async (appointment) => {
+  const status = normalizeAppointmentStatus(
+    appointment.status ?? appointment.bookingStatus,
+  );
+  const paymentStatus = normalizePaymentStatus(appointment.paymentStatus);
+  const paid =
+    PAID_TRANSACTION_STATUSES.includes(paymentStatus) &&
+    (await hasVerifiedStripePayment(appointment));
+  const completed = status === "completed";
+
+  return {
+    status,
+    paymentStatus,
+    paid,
+    completed,
+    eligible: paid && completed,
+  };
+};
+
+/**
+ * Loads an appointment the authenticated patient owns. Sends the error
+ * response itself and returns null when the request must stop.
+ */
+const loadOwnAppointment = async (req, res) => {
+  const appointmentId = String(req.params?.appointmentId ?? "").trim();
+
+  if (!isObjectIdString(appointmentId)) {
+    res.status(400).json({ success: false, message: "Invalid appointment ID" });
+    return null;
+  }
+
+  const appointment = await appointmentsCollection.findOne({
+    _id: { $in: objectIdVariants(appointmentId) },
+  });
+
+  if (!appointment) {
+    res.status(404).json({ success: false, message: "Appointment not found" });
+    return null;
+  }
+
+  if (!isOwnedByPatient(req.patient.patientId, appointment.patientId)) {
+    res.status(403).json({
+      success: false,
+      message: "You can only review your own appointments",
+    });
+    return null;
+  }
+
+  return appointment;
+};
+
+/** GET /api/reviews/eligibility/:appointmentId — patient only. */
+const getReviewEligibility = async (req, res) => {
+  try {
+    const appointment = await loadOwnAppointment(req, res);
+    if (!appointment) return;
+
+    const eligibility = await evaluateReviewEligibility(appointment);
+
+    const existingReview = await reviewsCollection.findOne({
+      appointmentId: { $in: objectIdVariants(appointment._id) },
+    });
+
+    const alreadyReviewed = Boolean(existingReview);
+
+    // Paid but not finished yet: the appointment card shows this exact
+    // message so the patient knows the review form will unlock later.
+    const reason = alreadyReviewed
+      ? "You have already reviewed this consultation."
+      : eligibility.eligible
+        ? null
+        : eligibility.paid
+          ? "You can review this doctor after your consultation is completed."
+          : "Payment for this consultation is not confirmed yet.";
+
+    res.status(200).json({
+      success: true,
+      message: "Review eligibility loaded",
+      data: {
+        appointmentId: String(appointment._id),
+        doctorId: appointment.doctorId ? String(appointment.doctorId) : null,
+        status: eligibility.status,
+        paymentStatus: eligibility.paymentStatus,
+        paid: eligibility.paid,
+        completed: eligibility.completed,
+        eligible: eligibility.eligible && !alreadyReviewed,
+        alreadyReviewed,
+        reason,
+        review: existingReview
+          ? {
+              rating: getReviewRating(existingReview),
+              comment: getReviewComment(existingReview),
+              createdAt:
+                existingReview.createdAt ||
+                existingReview.reviewedAt ||
+                existingReview.date ||
+                null,
+            }
+          : null,
+      },
+    });
+  } catch (error) {
+    console.error("Review eligibility error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Could not load review eligibility",
+    });
+  }
+};
+
+app.get(
+  ["/api/reviews/eligibility/:appointmentId", "/reviews/eligibility/:appointmentId"],
+  verifyPatient,
+  getReviewEligibility,
+);
+
+/** GET /api/reviews/doctor/:doctorId — public, no auth required. */
+const getDoctorReviewsRoute = async (req, res) => {
+  try {
+    const doctorId = String(req.params?.doctorId ?? "").trim();
+
+    if (!isObjectIdString(doctorId)) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Invalid doctor ID" });
+    }
+
+    const doctorVariants = objectIdVariants(doctorId);
+
+    const [reviewDocs, doctorDoc, statsMap] = await Promise.all([
+      reviewsCollection
+        .find({ doctorId: { $in: doctorVariants } })
+        .sort({ createdAt: -1, date: -1, reviewedAt: -1 })
+        .limit(50)
+        .toArray(),
+      userCollection.findOne({ _id: { $in: doctorVariants } }),
+      buildDoctorReviewStats([doctorId]),
+    ]);
+
+    res.status(200).json({
+      success: true,
+      message: "Doctor reviews loaded",
+      data: {
+        doctorId,
+        doctorName: doctorDoc?.name || "",
+        reviews: reviewDocs
+          .map(serializePublicReview)
+          .filter((review) => review.rating !== null),
+        stats: statsMap.get(mapKey(doctorDoc?._id ?? doctorId)) ?? {
+          rating: null,
+          reviewCount: 0,
+        },
+      },
+    });
+  } catch (error) {
+    console.error("Doctor reviews error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Could not load reviews",
+    });
+  }
+};
+
+app.get(
+  ["/api/reviews/doctor/:doctorId", "/reviews/doctor/:doctorId"],
+  getDoctorReviewsRoute,
+);
+
+/** POST /api/reviews — patient only; appointment must be paid + completed. */
+const createReview = async (req, res) => {
+  try {
+    const appointmentIdRaw = String(req.body?.appointmentId ?? "").trim();
+
+    if (!isObjectIdString(appointmentIdRaw)) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Invalid appointment ID" });
+    }
+
+    const appointment = await appointmentsCollection.findOne({
+      _id: { $in: objectIdVariants(appointmentIdRaw) },
+    });
+
+    if (!appointment) {
+      return res
+        .status(404)
+        .json({ success: false, message: "Appointment not found" });
+    }
+
+    // Never trust a client-supplied patient/doctor: ownership comes from the
+    // appointment document, and the patient id comes from the JWT.
+    if (!isOwnedByPatient(req.patient.patientId, appointment.patientId)) {
+      return res.status(403).json({
+        success: false,
+        message: "You can only review your own appointments",
+      });
+    }
+
+    const eligibility = await evaluateReviewEligibility(appointment);
+
+    if (!eligibility.eligible) {
+      return res.status(409).json({
+        success: false,
+        message: eligibility.paid
+          ? "You can review this doctor after your consultation is completed."
+          : "Payment for this consultation is not confirmed yet.",
+      });
+    }
+
+    // Friendly duplicate check before the unique index rejects the insert.
+    const existing = await reviewsCollection.findOne({
+      appointmentId: { $in: objectIdVariants(appointment._id) },
+    });
+
+    if (existing) {
+      return res.status(409).json({
+        success: false,
+        message: "You have already reviewed this consultation.",
+      });
+    }
+
+    const rating = Number(req.body?.rating);
+
+    if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+      return res.status(400).json({
+        success: false,
+        message: "Rating must be a whole number between 1 and 5",
+      });
+    }
+
+    const comment = String(req.body?.comment ?? "").trim();
+
+    if (comment.length < REVIEW_MIN_COMMENT_LENGTH) {
+      return res.status(400).json({
+        success: false,
+        message: `Please write at least ${REVIEW_MIN_COMMENT_LENGTH} characters`,
+      });
+    }
+
+    if (comment.length > REVIEW_MAX_COMMENT_LENGTH) {
+      return res.status(400).json({
+        success: false,
+        message: `Your review cannot exceed ${REVIEW_MAX_COMMENT_LENGTH} characters`,
+      });
+    }
+
+    const doctorDoc = appointment.doctorId
+      ? await userCollection.findOne({
+          _id: { $in: objectIdVariants(appointment.doctorId) },
+        })
+      : null;
+
+    const now = new Date();
+
+    const reviewDoc = {
+      appointmentId: appointment._id,
+      doctorId: appointment.doctorId ?? null,
+      patientId: appointment.patientId ?? req.patient.patientId,
+      patientName: req.patient.name || "Patient",
+      patientEmail: req.patient.email || "",
+      doctorName: doctorDoc?.name || "",
+      rating,
+      comment,
+      date: appointment.date || "",
+      mode: appointment.mode || "",
+      createdAt: now,
+      reviewedAt: now,
+      updatedAt: now,
+    };
+
+    let insertedId;
+
+    try {
+      const result = await reviewsCollection.insertOne(reviewDoc);
+      insertedId = result.insertedId;
+    } catch (insertError) {
+      // 11000 = duplicate key: a concurrent request already reviewed this
+      // appointment, so the unique index wins the race.
+      if (insertError?.code === 11000) {
+        return res.status(409).json({
+          success: false,
+          message: "You have already reviewed this consultation.",
+        });
+      }
+      throw insertError;
+    }
+
+    // Recompute the doctor's live stats so the UI can refresh immediately.
+    const statsMap = await buildDoctorReviewStats(
+      appointment.doctorId ? [appointment.doctorId] : [],
+    );
+    const stats =
+      (appointment.doctorId &&
+        statsMap.get(mapKey(appointment.doctorId))) || {
+        rating: null,
+        reviewCount: 0,
+      };
+
+    res.status(201).json({
+      success: true,
+      message: "Review submitted successfully",
+      data: {
+        id: String(insertedId),
+        appointmentId: String(appointment._id),
+        doctorId: appointment.doctorId ? String(appointment.doctorId) : null,
+        rating,
+        comment,
+        createdAt: now,
+        stats,
+      },
+    });
+  } catch (error) {
+    console.error("Create review error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Could not submit review",
+    });
+  }
+};
+
+app.post(["/api/reviews", "/reviews"], verifyPatient, createReview);
+
 // ----------------------------------------------
 // POST /api/payments/release — release the pending reservation of an unpaid
 // booking (used by the cancel page). Confirmed, completed or already-paid
@@ -5801,6 +6202,20 @@ const getReviewComment = (doc) => {
   return typeof raw === "string" ? raw.trim() : "";
 };
 
+// Valid review ratings are 1-5 (matching `getReviewRating`); anything else is
+// ignored so malformed review documents cannot skew the Top Rated ordering or
+// the doctor's average rating.
+const publicReviewRatingValueExpression = {
+  $convert: {
+    input: {
+      $ifNull: ["$rating", { $ifNull: ["$stars", "$score"] }],
+    },
+    to: "double",
+    onError: null,
+    onNull: null,
+  },
+};
+
 const summarizeReviews = (docs = []) => {
   let sum = 0;
   let rated = 0;
@@ -5816,32 +6231,62 @@ const summarizeReviews = (docs = []) => {
 
   return {
     rating: rated ? Math.round((sum / rated) * 10) / 10 : null,
-    reviewCount: docs.length,
+    reviewCount: rated,
   };
 };
 
+/**
+ * Single source of truth for doctor rating statistics: an aggregation over the
+ * entire `reviews` collection (no document limit), grouped by the doctor id
+ * stored as a lowercase hex string so ObjectId and string forms share a bucket.
+ * Only valid 1-5 ratings contribute to the average and count, and the partial
+ * unique index on `appointmentId` prevents duplicate reviews from ever being
+ * counted twice.
+ */
 const buildDoctorReviewStats = async (doctorIds = []) => {
-  const queryVariants = doctorIds.flatMap((id) => objectIdVariants(id));
-  const grouped = new Map();
+  const queryVariants = [
+    ...new Map(
+      doctorIds
+        .flatMap((id) => objectIdVariants(id))
+        .map((variant) => [mapKey(variant), variant]),
+    ).values(),
+  ];
 
   if (!queryVariants.length) return new Map();
 
-  const docs = await reviewsCollection
-    .find({ doctorId: { $in: queryVariants } })
-    .project({ doctorId: 1, rating: 1, stars: 1, score: 1 })
+  const validRatingCondition = {
+    $and: [
+      { $gte: [publicReviewRatingValueExpression, 1] },
+      { $lte: [publicReviewRatingValueExpression, 5] },
+    ],
+  };
+
+  const grouped = await reviewsCollection
+    .aggregate([
+      { $match: { doctorId: { $in: queryVariants } } },
+      {
+        $group: {
+          _id: { $toLower: { $toString: "$doctorId" } },
+          reviewCount: {
+            $sum: { $cond: [validRatingCondition, 1, 0] },
+          },
+          ratingSum: {
+            $sum: { $cond: [validRatingCondition, publicReviewRatingValueExpression, 0] },
+          },
+        },
+      },
+    ])
     .toArray();
 
-  for (const doc of docs) {
-    const key = mapKey(doc.doctorId);
-    const list = grouped.get(key) || [];
-    list.push(doc);
-    grouped.set(key, list);
-  }
-
   return new Map(
-    [...grouped.entries()].map(([key, docsForKey]) => [
-      key,
-      summarizeReviews(docsForKey),
+    grouped.map((group) => [
+      mapKey(group._id),
+      {
+        rating: group.reviewCount
+          ? Math.round((group.ratingSum / group.reviewCount) * 10) / 10
+          : null,
+        reviewCount: group.reviewCount,
+      },
     ]),
   );
 };
@@ -6030,19 +6475,6 @@ const publicDoctorFeeExpression = {
       "BDT",
       "bdt",
     ]),
-    to: "double",
-    onError: null,
-    onNull: null,
-  },
-};
-
-// Valid review ratings are 1-5 (matching `getReviewRating`); anything else is
-// ignored so malformed review documents cannot skew the Top Rated ordering.
-const publicReviewRatingValueExpression = {
-  $convert: {
-    input: {
-      $ifNull: ["$rating", { $ifNull: ["$stars", "$score"] }],
-    },
     to: "double",
     onError: null,
     onNull: null,
@@ -6284,13 +6716,13 @@ app.get(["/api/doctors/public", "/doctors/public"], async (req, res) => {
 // and every optional field is read from the doctor's real profile document
 // (empty when the specialist has not filled it in yet).
 
-const serializePublicDoctorDetail = (doc, reviewDocs = []) => {
+const serializePublicDoctorDetail = (doc, reviewDocs = [], reviewSummary = null) => {
   const verificationStatus = normalizeVerificationStatus(
     doc.verificationStatus,
   );
   const department = doc.department || "";
   const specialtyTitle = doc.specialtyTitle || "";
-  const reviewSummary = summarizeReviews(reviewDocs);
+  const stats = reviewSummary ?? summarizeReviews(reviewDocs);
 
   return {
     id: String(doc._id),
@@ -6331,8 +6763,8 @@ const serializePublicDoctorDetail = (doc, reviewDocs = []) => {
     certifications: toStringList(
       doc.certifications ?? doc.certificates ?? doc.boardCertifications,
     ),
-    rating: reviewSummary.rating,
-    reviewCount: reviewSummary.reviewCount,
+    rating: stats.rating,
+    reviewCount: stats.reviewCount,
   };
 };
 
@@ -6442,8 +6874,15 @@ app.get(
         });
       }
 
-      const reviewDocs = await getPublicDoctorReviews(doctor._id);
-      const doctorDetail = serializePublicDoctorDetail(doctor, reviewDocs);
+      const [reviewDocs, statsMap] = await Promise.all([
+        getPublicDoctorReviews(doctor._id),
+        buildDoctorReviewStats([doctor._id]),
+      ]);
+      const doctorDetail = serializePublicDoctorDetail(
+        doctor,
+        reviewDocs,
+        statsMap.get(mapKey(doctor._id)) ?? { rating: null, reviewCount: 0 },
+      );
       const reviews = reviewDocs
         .filter((doc) => getReviewComment(doc))
         .map(serializePublicReview);
