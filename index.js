@@ -1224,7 +1224,7 @@ const buildSlotMap = async (slotIds) => {
 const getAppointmentSlotId = (appointment) =>
   appointment.slotId ?? appointment.slot ?? appointment.reservedSlotId ?? null;
 
-const serializeAppointment = (doc, doctorMap, slotMap) => {
+const serializeAppointment = (doc, doctorMap, slotMap, reviewedKeys = null) => {
   const slotIdValue = getAppointmentSlotId(doc);
   const slot = slotMap.get(mapKey(slotIdValue));
   const doctorIdValue = doc.doctorId ?? slot?.doctorId ?? "";
@@ -1267,6 +1267,10 @@ const serializeAppointment = (doc, doctorMap, slotMap) => {
     paymentStatus: doc.paymentStatus
       ? normalizePaymentStatus(doc.paymentStatus)
       : null,
+    /** From the `reviews` collection, not from client state. */
+    hasReviewed: reviewedKeys
+      ? reviewedKeys.has(mapKey(doc._id))
+      : false,
     createdAt: toIsoString(doc.createdAt),
     updatedAt: toIsoString(doc.updatedAt),
     cancelledAt: toIsoString(doc.cancelledAt),
@@ -1296,7 +1300,23 @@ const enrichAppointments = async (docs) => {
 
   const doctorMap = await buildDoctorMap([...doctorIds]);
 
-  return docs.map((doc) => serializeAppointment(doc, doctorMap, slotMap));
+  // One query for the whole page: `hasReviewed` comes straight from MongoDB so
+  // the patient's Write Review button is driven by the stored review record,
+  // never by optimistic front-end state.
+  const reviewedKeys = new Set(
+    (
+      await reviewsCollection
+        .find({
+          appointmentId: { $in: docs.flatMap((doc) => objectIdVariants(doc._id)) },
+        })
+        .project({ appointmentId: 1 })
+        .toArray()
+    ).map((doc) => mapKey(doc.appointmentId)),
+  );
+
+  return docs.map((doc) =>
+    serializeAppointment(doc, doctorMap, slotMap, reviewedKeys),
+  );
 };
 
 const APPOINTMENT_UPCOMING_STATUSES = new Set(["pending", "confirmed"]);
