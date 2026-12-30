@@ -2776,6 +2776,117 @@ app.get(
 );
 
 // ======================================
+// COMPLETE APPOINTMENT (assigned doctor only)
+// PATCH /api/doctor/bookings/:bookingId/complete
+// ======================================
+//
+// The doctor who owns the booking marks a consultation as finished once it has
+// taken place — nothing is ever completed automatically. `verifyDoctor` plus
+// the ownership check mean a patient (or another doctor) can never change the
+// status, and the status filter inside the update makes the transition atomic:
+// an appointment that is already Completed or Cancelled can never be completed
+// again, even by two concurrent clicks.
+
+const completeDoctorBooking = async (req, res) => {
+  try {
+    const { bookingId } = req.params;
+
+    if (!isObjectIdString(bookingId)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid booking ID",
+      });
+    }
+
+    const appointment = await appointmentsCollection.findOne({
+      _id: { $in: objectIdVariants(bookingId) },
+    });
+
+    if (!appointment) {
+      return res.status(404).json({
+        success: false,
+        message: "Booking request not found",
+      });
+    }
+
+    // Only the assigned doctor may complete their own appointment.
+    if (!isOwnedByPatient(req.doctor.doctorId, appointment.doctorId)) {
+      return res.status(403).json({
+        success: false,
+        message: "You can only complete your own appointments",
+      });
+    }
+
+    const currentStatus = normalizeAppointmentStatus(
+      appointment.status ?? appointment.bookingStatus,
+    );
+
+    if (currentStatus === "completed" || currentStatus === "cancelled") {
+      return res.status(409).json({
+        success: false,
+        message: `This appointment is already ${currentStatus} and cannot be completed again.`,
+      });
+    }
+
+    const now = new Date();
+
+    // The doctor + status filters make the update atomic, so a concurrent
+    // cancel (or a second click) can never produce a double transition.
+    const updated = await appointmentsCollection.findOneAndUpdate(
+      {
+        _id: { $in: objectIdVariants(bookingId) },
+        doctorId: { $in: objectIdVariants(req.doctor.doctorId) },
+        status: { $regex: /^\s*(pending|confirmed)\s*$/i },
+      },
+      {
+        $set: {
+          status: "Completed",
+          bookingStatus: "Completed",
+          updatedAt: now,
+        },
+      },
+      { returnDocument: "after" },
+    );
+
+    if (!updated) {
+      return res.status(409).json({
+        success: false,
+        message: "This appointment can no longer be completed.",
+      });
+    }
+
+    const doctorMap = await buildDoctorMap(
+      updated.doctorId ? [String(updated.doctorId)] : [],
+    );
+    const doctor = doctorMap.get(mapKey(updated.doctorId)) || null;
+
+    res.status(200).json({
+      success: true,
+      message: "Appointment marked as completed",
+      data: {
+        booking: serializeBooking(updated, doctor),
+      },
+    });
+  } catch (error) {
+    console.error("Complete appointment error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Failed to complete appointment",
+    });
+  }
+};
+
+app.patch(
+  [
+    "/api/doctor/bookings/:bookingId/complete",
+    "/doctor/bookings/:bookingId/complete",
+  ],
+  verifyDoctor,
+  completeDoctorBooking,
+);
+
+// ======================================
 // STRIPE CHECKOUT PAYMENTS
 // ======================================
 //
@@ -4376,8 +4487,9 @@ app.get(["/api/reviews/recent", "/reviews/recent"], async (req, res) => {
 /**
  * GET /api/reviews/top-rated — dynamic Top 6 Rated Doctors aggregation.
  * Groups valid (1-5) reviews by doctor, sorts by the unrounded average rating
- * descending with total review count as the tie-breaker, joins the real doctor
- * profiles, and returns at most six doctors with at least one valid review.
+ * descending with total review count as the tie-breaker, joins only approved,
+ * verified, active doctor profiles, and returns at most six doctors with at
+ * least one valid review.
  */
 const TOP_RATED_DOCTORS_LIMIT = 6;
 
@@ -4402,7 +4514,6 @@ app.get(["/api/reviews/top-rated", "/reviews/top-rated"], async (_req, res) => {
         },
         { $match: { reviewCount: { $gt: 0 } } },
         { $sort: { averageRating: -1, reviewCount: -1, _id: 1 } },
-        { $limit: TOP_RATED_DOCTORS_LIMIT },
         {
           $lookup: {
             from: "user",
@@ -4425,9 +4536,23 @@ app.get(["/api/reviews/top-rated", "/reviews/top-rated"], async (_req, res) => {
                         ],
                       },
                       {
+                        $eq: [
+                          { $toLower: { $ifNull: ["$verificationStatus", ""] } },
+                          "approved",
+                        ],
+                      },
+                      {
+                        $eq: [
+                          { $ifNull: ["$verifiedSpecialist", false] },
+                          true,
+                        ],
+                      },
+                      {
                         $ne: [
                           {
-                            $toLower: { $ifNull: ["$accountStatus", "active"] },
+                            $toLower: {
+                              $ifNull: ["$accountStatus", "active"],
+                            },
                           },
                           "suspended",
                         ],
@@ -4441,7 +4566,10 @@ app.get(["/api/reviews/top-rated", "/reviews/top-rated"], async (_req, res) => {
             as: "doctorDocs",
           },
         },
+        // Drop doctors that did not pass the approved/verified lookup before
+        // applying the cap so ineligible doctors never consume a Top 6 slot.
         { $unwind: "$doctorDocs" },
+        { $limit: TOP_RATED_DOCTORS_LIMIT },
       ])
       .toArray();
 
